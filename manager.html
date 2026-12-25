@@ -11,6 +11,10 @@
 </head>
 <body class="bg-gray-100 text-gray-800 dark:bg-gray-900 dark:text-gray-100 transition-colors">
 
+<div id="status-banner" class="hidden bg-yellow-50 border-l-4 border-yellow-500 text-yellow-900 p-3 m-3 rounded shadow">
+  <p class="font-bold mb-1"><i class="fas fa-info-circle mr-1"></i>Статус загрузки</p>
+  <ul id="status-list" class="text-sm space-y-0.5"></ul>
+</div>
 
 <header class="flex justify-between items-center p-3 bg-white dark:bg-gray-800 shadow-md sticky top-0 z-30">
   <div class="flex items-center gap-2">
@@ -39,6 +43,14 @@
     </div>
 
     <aside class="lg:w-[420px] lg:h-full lg:overflow-y-auto lg:pr-1 space-y-3 mt-2 lg:mt-0">
+
+      <!-- Выбор варианта карты -->
+      <div class="bg-white dark:bg-gray-800 rounded-lg shadow p-3">
+        <button id="btn-choose-map" class="w-full px-3 py-2 bg-indigo-600 text-white rounded text-sm font-semibold hover:bg-indigo-700">
+          <i class="fas fa-map mr-1"></i>Выбрать вариант карты
+        </button>
+        <div id="current-map-name" class="text-xs text-gray-500 mt-1"></div>
+      </div>
 
       <!-- Раскладки -->
       <div class="bg-white dark:bg-gray-800 rounded-lg shadow p-3">
@@ -132,7 +144,53 @@
         </button>
         <p class="text-xs text-gray-500 mt-2">Рейтинг союзов — внизу страницы. Не забудьте «Сохранить раскладку» или «Утвердить», чтобы цвета применились у всех.</p>
       </div>
+      <!-- Размещение текста -->
+      <details class="bg-white dark:bg-gray-800 rounded-lg shadow overflow-hidden">
+        <summary class="p-3 cursor-pointer font-semibold"><i class="fas fa-font mr-2 text-purple-500"></i>Размещение текста</summary>
+        <div class="px-3 pb-3 space-y-3">
+          
+          <label class="flex items-center text-sm font-bold cursor-pointer text-purple-600 dark:text-purple-400 bg-purple-50 dark:bg-purple-900/30 p-2 rounded border border-purple-200 dark:border-purple-800">
+            <input type="checkbox" id="chk-edit-labels-mode" class="mr-2 w-4 h-4">
+            Режим редактирования надписей
+          </label>
 
+          <div id="label-controls-panel" class="space-y-3 opacity-50 pointer-events-none transition-opacity">
+            
+            <div class="flex flex-col gap-2 p-2 bg-gray-50 dark:bg-gray-700/50 rounded border border-gray-200 dark:border-gray-600">
+              <label class="flex items-center text-xs font-semibold cursor-pointer text-blue-600 dark:text-blue-400">
+                <input type="checkbox" id="chk-drag-drop" class="mr-2">
+                Перетаскивание (Drag & Drop)
+              </label>
+              <label class="flex items-center text-xs font-semibold cursor-pointer text-gray-700 dark:text-gray-300">
+                <input type="checkbox" id="chk-show-hidden" class="mr-2">
+                Показать скрытый текст
+              </label>
+              <label class="flex items-center text-xs font-semibold cursor-pointer text-gray-700 dark:text-gray-300">
+                <input type="checkbox" id="chk-multi-select" class="mr-2">
+                Множественный выбор территорий
+              </label>
+            </div>
+
+            <div class="grid grid-cols-2 gap-2">
+              <button id="btn-label-select-all" class="px-2 py-1 bg-blue-600 text-white rounded text-xs hover:bg-blue-700 disabled:opacity-50">Выбрать все</button>
+              <button id="btn-label-clear-selection" class="px-2 py-1 bg-gray-600 text-white rounded text-xs hover:bg-gray-700 disabled:opacity-50">Убрать выделение</button>
+            </div>
+
+            <div class="grid grid-cols-2 gap-2 pt-2 border-t dark:border-gray-700">
+              <div><label class="text-xs">Смещение X</label><input type="range" id="lbl-dx" min="-50" max="50" step="1" value="0" class="w-full disabled:opacity-50" disabled></div>
+              <div><label class="text-xs">Смещение Y</label><input type="range" id="lbl-dy" min="-50" max="50" step="1" value="0" class="w-full disabled:opacity-50" disabled></div>
+              <div><label class="text-xs">Поворот</label><input type="range" id="lbl-rot" min="-180" max="180" step="5" value="0" class="w-full disabled:opacity-50" disabled></div>
+              <div><label class="text-xs">Масштаб</label><input type="range" id="lbl-scale" min="0.3" max="3" step="0.1" value="1" class="w-full disabled:opacity-50" disabled></div>
+            </div>
+            
+            <button id="btn-reset-labels" class="w-full px-2 py-1 bg-orange-600 text-white rounded text-xs hover:bg-orange-700 disabled:opacity-50" disabled><i class="fas fa-undo mr-1"></i>Сбросить размещение</button>
+            <p class="text-[10px] text-gray-500 leading-tight mt-1">Выделите территории (кликом по карте) и перетаскивайте их подписи мышкой/пальцем прямо на карте.</p>
+          </div>
+
+          <!-- Кнопка вне гасимой панели: сохраняет все настройки подписей сразу -->
+          <button id="btn-save-labels" class="w-full px-2 py-2 bg-purple-600 text-white rounded text-xs font-semibold hover:bg-purple-700"><i class="fas fa-save mr-1"></i>Сохранить подписи</button>
+        </div>
+      </details>
       <!-- Сохранение -->
       <div class="bg-white dark:bg-gray-800 rounded-lg shadow p-3 space-y-2 border-t-4 border-blue-500">
         <button id="btn-save-layout" class="w-full bg-blue-600 hover:bg-blue-700 text-white py-2 rounded font-semibold">
@@ -218,6 +276,16 @@
       <button id="btn-close-layouts" class="text-gray-500 hover:text-gray-700"><i class="fas fa-times text-xl"></i></button>
     </div>
     <div id="layouts-list"></div>
+  </div>
+</div>
+
+<div id="modal-choose-map" class="fixed inset-0 bg-black/60 flex items-center justify-center hidden z-50 p-4">
+  <div class="bg-white dark:bg-gray-800 p-4 rounded-lg shadow-xl w-full max-w-lg max-h-[90vh] overflow-y-auto">
+    <div class="flex justify-between items-center mb-3">
+      <h3 class="text-xl font-bold"><i class="fas fa-map mr-2 text-indigo-500"></i>Вариант карты</h3>
+      <button id="btn-close-choose-map" class="text-gray-500 hover:text-gray-700 dark:hover:text-gray-300"><i class="fas fa-times text-xl"></i></button>
+    </div>
+    <div id="maps-choose-list" class="text-sm"></div>
   </div>
 </div>
 

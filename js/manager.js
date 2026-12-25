@@ -1,23 +1,66 @@
 import { db } from './firebase-config.js';
 import {
   collection, getDocs, doc, setDoc, deleteDoc, updateDoc, addDoc,
-  serverTimestamp, getDoc
+  serverTimestamp, getDoc,
 } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
-import { initTheme, toast, nowString, formatDate, setMeta, customConfirm } from './utils.js';
 import {
-  initMap, toggleLabels, exportMapPNG, getLabelSettings, setLabelSettings,
-  saveLabelSettings, selectTerritory, getSelected, clearSelection, selectAllFiltered,
-  getAllTerritoryIds, getTerritoryTypes, getFilteredTerritories,
-  setPreviewData, getTerritoryType, getTerritoryLevel, setupLabelsToggle,
-  setupUnassignedIconsToggle,
-  computeAllianceStats, canSelectWithAdjacency,
-  isLabelsVisible, isUnassignedIconsVisible, toggleLabelsExternal, toggleIconsExternal
+  initTheme, toast, nowString, formatDate, setMeta, customConfirm,
+  openModal, closeModal, on, escapeHtml, createAllianceId, validateTag,
+  renumberRanks, sortByRank,
+} from './utils.js';
+import {
+  initMap, exportMapPNG, getLabelSettings, setLabelSettings, saveLabelSettings,
+  selectTerritory, getSelected, clearSelection, selectAllFiltered, getFilteredTerritories,
+  getTerritoryType, getTerritoryLevel, setPreviewData, canSelectWithAdjacency,
+  setupLabelsToggle, setupUnassignedIconsToggle,
+  computeAllianceStats, computeAllianceIncomes, computeAllianceBonuses,
+  isLabelsVisible, isUnassignedIconsVisible,
+  isHiddenLabelsVisible, toggleHiddenLabelsExternal, setHiddenLabelsVisible,
+  setDragMode, setLabelEditMode as setLabelEditModeCore,
+  setMapEditMode, isMapEditMode,
+  selectAllianceTerritories, scrollToMap, focusAllianceTerritories,
+  getActiveMap, getFilterTypes, getTerritoryIcon,
 } from './map-core.js';
+import { listMaps, getActiveMapId, setActiveMapId } from './maps-store.js';
 import { requireAuth, logout } from './auth.js';
 import { pickUniqueColor } from './palette.js';
+import {
+  renderAlliancesRanking, renderAllianceSelect, syncLabelSliders,
+  patchSelectedLabels, resetLabelCfg, shuffleAllianceColors,
+  initFilterState, setAllFilters, renderFilterControls,
+} from './common-ui.js';
+import {
+  createFsPanel, setFsPanelVisible, syncFsMode, syncFsAdjacency, syncFsLimits,
+} from './fs-panel.js';
+import {
+  MODES, DEFAULT_LIMITS, LAYOUT_STATUS, STORAGE_KEYS, ARCADIA_ID,
+} from './constants.js';
 
-const CITY_TYPES = ['D', 'Z', 'G', 'M', 'C', 'V'];
+/* ═══════════════════════════════════════════════════════════════
+   СОСТОЯНИЕ
+   ═══════════════════════════════════════════════════════════════ */
 
+let session = null;
+let mode = MODES.territoryToAlliance;
+let selectedAllianceId = null;
+let workingAlliances = [];
+let workingAssignments = {};
+let filters = {};
+let savedLayoutId = null;
+let mapReady = false;
+let editingAllianceId = null;
+let labelEditMode = false;
+let isMultiSelect = false;
+
+let adjacencyMode = false;
+let respectLimits = false;
+let limitCities = DEFAULT_LIMITS.cities;
+let limitBastions = DEFAULT_LIMITS.bastions;
+let limitTradePosts = DEFAULT_LIMITS.trade;
+
+const sessionKey = () => STORAGE_KEYS.working(session.keyId);
+
+/** Пишет строку в статус-баннер страницы. */
 function addStatus(msg, ok = true) {
   const banner = document.getElementById('status-banner');
   const list = document.getElementById('status-list');
@@ -27,76 +70,11 @@ function addStatus(msg, ok = true) {
   li.textContent = msg;
   li.style.color = ok ? '#166534' : '#991b1b';
   list.appendChild(li);
-  console.log(`[STATUS ${ok ? 'OK' : 'ERR'}] ${msg}`);
 }
 
-let session = null;
-let mode = 'territory-to-alliance';
-let selectedAllianceId = null;
-let workingAlliances = [];
-let workingAssignments = {};
-let filters = {};
-let savedLayoutId = null;
-let mapReady = false;
-let adjacencyMode = false;
-let respectLimits = false;
-let limitCities = 6;
-let limitBastions = 6;
-let limitTradePosts = Infinity;
-let editingAllianceId = null;
-
-function initFilters() {
-  filters = {};
-  for (const [t, cfg] of Object.entries(getTerritoryTypes())) {
-    if (cfg.subs) {
-      filters[t] = {};
-      cfg.levels.forEach(l => filters[t][l] = true);
-    } else {
-      filters[t] = true;
-    }
-  }
-}
-
-// ⭐ Помощники для лимитов
-function parseLimitInput(val) {
-  if (val === undefined || val === null) return Infinity;
-  const s = String(val).trim();
-  if (s === '' || s === '∞' || s.toLowerCase() === 'infinity') return Infinity;
-  const num = parseInt(s, 10);
-  return isNaN(num) ? Infinity : Math.max(0, num);
-}
-
-function countAllianceTerritories(aid) {
-  let cities = 0, bastions = 0, trade = 0;
-  for (const [tid, a] of Object.entries(workingAssignments)) {
-    if (a !== aid) continue;
-    const t = getTerritoryType(tid);
-    if (t === 'B') bastions++;
-    else if (t === 'T') trade++;
-    else cities++;
-  }
-  return { cities, bastions, trade };
-}
-
-function syncLimitUI() {
-  const setVal = (id, val) => {
-    const el = document.getElementById(id);
-    if (el) el.value = val === Infinity ? '∞' : val;
-  };
-  setVal('limit-cities', limitCities);
-  setVal('fs-limit-cities', limitCities);
-  setVal('limit-bastions', limitBastions);
-  setVal('fs-limit-bastions', limitBastions);
-  setVal('limit-trade', limitTradePosts);
-  setVal('fs-limit-trade', limitTradePosts);
-
-  const setChk = (id, val) => {
-    const el = document.getElementById(id);
-    if (el) el.checked = val;
-  };
-  setChk('chk-respect-limits', respectLimits);
-  setChk('fs-chk-respect-limits', respectLimits);
-}
+/* ═══════════════════════════════════════════════════════════════
+   СТАРТ
+   ═══════════════════════════════════════════════════════════════ */
 
 document.addEventListener('DOMContentLoaded', async () => {
   addStatus('✓ JS-модуль manager.js загружен');
@@ -105,8 +83,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   if (!session) { addStatus('✗ Не авторизован', false); return; }
   addStatus(`✓ Сессия: ${session.name}${session.isMainManager ? ' (Главный)' : ''}`);
 
-  try { initFilters(); addStatus('✓ Фильтры инициализированы'); }
-  catch (e) { addStatus('✗ Фильтры: ' + e.message, false); return; }
+  filters = initFilterState(getFilterTypes());
+  addStatus('✓ Фильтры инициализированы');
 
   try { initUIBindings(); addStatus('✓ Обработчики кнопок привязаны'); }
   catch (e) { addStatus('✗ Ошибка привязки UI: ' + e.message, false); console.error(e); return; }
@@ -118,109 +96,27 @@ document.addEventListener('DOMContentLoaded', async () => {
   if (!session.isMainManager) document.getElementById('btn-approve-text').textContent = 'На утверждение';
   else document.getElementById('user-badge').classList.remove('hidden');
 
-  document.getElementById('btn-logout').addEventListener('click', async () => {
-    if (await customConfirm('Выйти? Несохранённые изменения будут потеряны.')) logout();
-  });
-
   try {
     const res = await initMap({
       containerId: 'map-container',
       interactive: true,
       clickHandler: onTerritoryClick,
-      onFullscreenEditToggle: (active) => {
-        const panel = document.getElementById('fullscreen-edit-panel');
-        if (panel) {
-          panel.classList.toggle('hidden', !active);
-          if (active) updateFsVisualToggles();
-        }
-      }
+      onFullscreenEditToggle: (active) => setFsPanelVisible(active, { onShown: updateSlidersFromSelection }),
     });
-    
     if (!res) {
       addStatus('✗ Карта НЕ загружена', false);
       toast('Карта не загружена', 'error');
       return;
     }
     mapReady = true;
+    initFsPanel();
     addStatus('✓ Карта загружена');
 
-    const mapContainer = document.getElementById('map-container');
-    if (mapContainer && !document.getElementById('fullscreen-edit-panel')) {
-      const panelHtml = `
-        <div id="fullscreen-edit-panel" class="hidden absolute top-0 right-0 h-full w-[320px] bg-white/95 dark:bg-gray-800/95 backdrop-blur shadow-2xl z-30 overflow-y-auto flex flex-col border-l border-gray-200 dark:border-gray-700">
-          <div class="p-3 border-b dark:border-gray-700 flex justify-between items-center sticky top-0 bg-white/95 dark:bg-gray-800/95 z-10">
-            <h3 class="font-bold text-sm"><i class="fas fa-tools mr-1 text-blue-500"></i>Инструменты</h3>
-            <button id="btn-close-fullscreen-panel" class="text-gray-500 hover:text-gray-700 dark:hover:text-gray-300"><i class="fas fa-times"></i></button>
-          </div>
-          <div class="p-3 space-y-4 text-sm">
-            <div class="grid grid-cols-2 gap-2 pb-2 border-b dark:border-gray-700">
-              <button id="fs-btn-labels" class="px-2 py-1 bg-gray-200 dark:bg-gray-700 text-xs rounded text-gray-700 dark:text-gray-200">
-                <i class="fas fa-eye mr-1"></i>Подписи
-              </button>
-              <button id="fs-btn-icons" class="px-2 py-1 bg-gray-200 dark:bg-gray-700 text-xs rounded text-gray-700 dark:text-gray-200">
-                <i class="fas fa-layer-group mr-1"></i>Иконки
-              </button>
-            </div>
-            <div>
-              <div class="font-semibold mb-1">Режим:</div>
-              <div class="space-y-1 text-xs">
-                <label class="flex items-center"><input type="radio" name="fs-edit-mode" value="territory-to-alliance" checked class="mr-2">Территории → Союз</label>
-                <label class="flex items-center"><input type="radio" name="fs-edit-mode" value="alliance-to-territory" class="mr-2">Союз → Территории</label>
-              </div>
-            </div>
-            <div>
-              <label class="block font-semibold mb-1">Активный союз:</label>
-              <div class="flex gap-1">
-                <select id="fs-alliance-select" class="flex-1 border rounded p-1.5 dark:bg-gray-700 dark:border-gray-600 text-xs"></select>
-                <button id="fs-btn-apply-alliance" class="px-2 py-1.5 bg-blue-600 text-white rounded text-xs whitespace-nowrap hover:bg-blue-700"><i class="fas fa-check"></i></button>
-              </div>
-            </div>
-            <label class="flex items-center text-xs cursor-pointer">
-              <input type="checkbox" id="fs-chk-adjacency" class="mr-2">
-              Только соседние территории
-            </label>
-            <label class="flex items-center text-xs cursor-pointer">
-              <input type="checkbox" id="fs-chk-respect-limits" class="mr-2">
-              Учитывать лимиты территорий
-            </label>
-            <div id="fs-selection-controls" class="grid grid-cols-2 gap-1">
-              <button id="fs-btn-select-all" class="px-2 py-1 bg-blue-600 text-white rounded text-xs hover:bg-blue-700"><i class="fas fa-check-square mr-1"></i>Все</button>
-              <button id="fs-btn-clear-selection" class="px-2 py-1 bg-gray-600 text-white rounded text-xs hover:bg-gray-700"><i class="fas fa-square mr-1"></i>Сброс</button>
-            </div>
-            <div class="space-y-1">
-              <button id="fs-btn-clear-selected" class="w-full px-2 py-1 bg-yellow-600 text-white rounded text-xs hover:bg-yellow-700">Очистить выбранное</button>
-              <button id="fs-btn-clear-all" class="w-full px-2 py-1 bg-red-600 text-white rounded text-xs hover:bg-red-700">Очистить всё</button>
-              <button id="fs-btn-clear-filtered" class="w-full px-2 py-1 bg-orange-600 text-white rounded text-xs hover:bg-orange-700">Очистить по фильтрам</button>
-            </div>
-            <div class="pt-2 border-t dark:border-gray-700">
-              <button id="fs-btn-shuffle-colors" class="w-full px-2 py-2 bg-pink-600 text-white rounded text-xs hover:bg-pink-700 font-semibold">
-                <i class="fas fa-random mr-1"></i>Перемешать цвета
-              </button>
-            </div>
-            <div class="pt-2 border-t dark:border-gray-700">
-              <div class="font-semibold mb-1 text-xs">Лимиты:</div>
-              <div class="grid grid-cols-3 gap-1">
-                <div>
-                  <label class="block text-[10px] text-gray-500">Города</label>
-                  <input type="number" id="fs-limit-cities" value="6" min="0" class="w-full border rounded p-1 dark:bg-gray-700 dark:border-gray-600 text-xs">
-                </div>
-                <div>
-                  <label class="block text-[10px] text-gray-500">Бастионы</label>
-                  <input type="number" id="fs-limit-bastions" value="6" min="0" class="w-full border rounded p-1 dark:bg-gray-700 dark:border-gray-600 text-xs">
-                </div>
-                <div>
-                  <label class="block text-[10px] text-gray-500">Торг.</label>
-                  <input type="text" id="fs-limit-trade" value="∞" class="w-full border rounded p-1 dark:bg-gray-700 dark:border-gray-600 text-xs">
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      `;
-      mapContainer.insertAdjacentHTML('beforeend', panelHtml);
-      initFullscreenPanelControls();
-      syncLimitUI();
-    }
+    // Категории фильтров и название карты зависят от варианта карты,
+    // поэтому пересчитываем их уже после загрузки карты.
+    filters = initFilterState(getFilterTypes());
+    redrawFilters();
+    updateCurrentMapLabel();
   } catch (e) {
     addStatus('✗ Ошибка карты: ' + e.message, false); console.error(e); return;
   }
@@ -238,8 +134,12 @@ document.addEventListener('DOMContentLoaded', async () => {
   catch (e) { addStatus('✗ Ошибка отрисовки: ' + e.message, false); console.error(e); }
 });
 
+/* ═══════════════════════════════════════════════════════════════
+   РАБОЧИЕ ДАННЫЕ (sessionStorage + Firestore)
+   ═══════════════════════════════════════════════════════════════ */
+
 async function loadCurrentState() {
-  const stored = sessionStorage.getItem('ts_working_' + session.keyId);
+  const stored = sessionStorage.getItem(sessionKey());
   if (stored) {
     try {
       const s = JSON.parse(stored);
@@ -247,48 +147,790 @@ async function loadCurrentState() {
       workingAssignments = s.assignments || {};
       savedLayoutId = s.layoutId || null;
       if (s.limits) {
-        limitCities = s.limits.cities ?? 6;
-        limitBastions = s.limits.bastions ?? 6;
-        limitTradePosts = s.limits.trade ?? Infinity;
+        limitCities = s.limits.cities ?? DEFAULT_LIMITS.cities;
+        limitBastions = s.limits.bastions ?? DEFAULT_LIMITS.bastions;
+        limitTradePosts = s.limits.trade ?? DEFAULT_LIMITS.trade;
         respectLimits = s.limits.respect ?? false;
       }
       applyWorking();
       return;
-    } catch {}
+    } catch { /* повреждённый снимок — перечитываем из Firestore */ }
   }
 
   const al = await getDocs(collection(db, 'alliances'));
   workingAlliances = [];
-  al.forEach(d => workingAlliances.push({ id: d.id, ...d.data() }));
-  workingAlliances.sort((a, b) => (a.rank ?? 999) - (b.rank ?? 999));
+  al.forEach((d) => workingAlliances.push({ id: d.id, ...d.data() }));
+  sortByRank(workingAlliances);
 
   const tt = await getDocs(collection(db, 'territories'));
   workingAssignments = {};
-  tt.forEach(d => workingAssignments[d.id] = d.data().allianceId);
+  tt.forEach((d) => { workingAssignments[d.id] = d.data().allianceId; });
 
   applyWorking();
 }
 
-function applyWorking() {
-  setPreviewData(
-    Object.fromEntries(workingAlliances.map(a => [a.id, a])),
-    workingAssignments
-  );
-}
-
 function saveWorkingToSession() {
-  sessionStorage.setItem('ts_working_' + session.keyId, JSON.stringify({
-    alliances: workingAlliances, 
-    assignments: workingAssignments, 
+  sessionStorage.setItem(sessionKey(), JSON.stringify({
+    alliances: workingAlliances,
+    assignments: workingAssignments,
     layoutId: savedLayoutId,
     limits: {
       cities: limitCities,
       bastions: limitBastions,
       trade: limitTradePosts,
-      respect: respectLimits
-    }
+      respect: respectLimits,
+    },
   }));
 }
+
+function applyWorking() {
+  setPreviewData(
+    Object.fromEntries(workingAlliances.map((a) => [a.id, a])),
+    workingAssignments,
+  );
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   ЛИМИТЫ
+   ═══════════════════════════════════════════════════════════════ */
+
+function parseLimitInput(val) {
+  if (val === undefined || val === null) return Infinity;
+  const s = String(val).trim();
+  if (s === '' || s === '∞' || s.toLowerCase() === 'infinity') return Infinity;
+  const num = parseInt(s, 10);
+  return isNaN(num) ? Infinity : Math.max(0, num);
+}
+
+function countAllianceTerritories(aid) {
+  let cities = 0, bastions = 0, trade = 0;
+  for (const [tid, a] of Object.entries(workingAssignments)) {
+    if (a !== aid) continue;
+    const icon = getTerritoryIcon(tid);
+    if (icon === 'bastion') bastions++;
+    else if (icon === 'trade') trade++;
+    else cities++;
+  }
+  return { cities, bastions, trade };
+}
+
+/** Разливает лимиты по обеим панелям (основной input'ы + FS-панель). */
+function syncLimitUI() {
+  const setVal = (id, val) => {
+    const el = document.getElementById(id);
+    if (el) el.value = val === Infinity ? '∞' : val;
+  };
+  setVal('limit-cities', limitCities);
+  setVal('limit-bastions', limitBastions);
+  setVal('limit-trade', limitTradePosts);
+
+  const chk = document.getElementById('chk-respect-limits');
+  if (chk) chk.checked = respectLimits;
+
+  syncFsLimits({ cities: limitCities, bastions: limitBastions, trade: limitTradePosts, respect: respectLimits });
+}
+
+/** Возвращает текст ошибки, если назначение `tid` союзу нарушает лимиты. */
+function limitErrorFor(aid, tid) {
+  const counts = countAllianceTerritories(aid);
+  const icon = getTerritoryIcon(tid);
+  if (icon === 'bastion' && counts.bastions >= limitBastions) {
+    return `Лимит бастионов для этого союза достигнут (${limitBastions})`;
+  }
+  if (icon === 'trade' && counts.trade >= limitTradePosts) {
+    return `Лимит торговых постов для этого союза достигнут (${limitTradePosts})`;
+  }
+  if (icon === 'city' && counts.cities >= limitCities) {
+    return `Лимит городов для этого союза достигнут (${limitCities})`;
+  }
+  return null;
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   КЛИК ПО ТЕРРИТОРИИ
+   ═══════════════════════════════════════════════════════════════ */
+
+function onTerritoryClick(id, el) {
+  if (!mapReady) return;
+  if (id === ARCADIA_ID) return;
+  if (!territoryPassesFilter(id)) { toast('Территория скрыта фильтрами', 'error'); return; }
+
+  // В режиме надписей только выделяем территории
+  if (labelEditMode) {
+    const isSel = el.classList.contains('selected');
+    if (!isMultiSelect) {
+      clearSelection();
+      if (!isSel) selectTerritory(id, true);
+    } else {
+      selectTerritory(id, !isSel);
+    }
+    updateSlidersFromSelection();
+    return;
+  }
+
+  if (mode === MODES.territoryToAlliance) {
+    const isSel = el.classList.contains('selected');
+    if (!isSel && adjacencyMode && !canSelectWithAdjacency(id, getSelected(), true)) {
+      toast('Можно выбирать только соседние территории', 'error');
+      return;
+    }
+    selectTerritory(id, !isSel);
+    updateSlidersFromSelection();
+    return;
+  }
+
+  // Режим «Союз → Территории»
+  if (!selectedAllianceId) { toast('Сначала выберите союз', 'error'); return; }
+
+  const isRemoving = workingAssignments[id] === selectedAllianceId;
+  if (!isRemoving) {
+    if (respectLimits) {
+      const error = limitErrorFor(selectedAllianceId, id);
+      if (error) { toast(error, 'error'); return; }
+    }
+    if (adjacencyMode) {
+      const allianceTerrs = Object.keys(workingAssignments).filter((k) => workingAssignments[k] === selectedAllianceId);
+      if (allianceTerrs.length > 0 && !canSelectWithAdjacency(id, allianceTerrs, true)) {
+        toast('Территория должна граничить с уже назначенными территориями этого союза', 'error');
+        return;
+      }
+    }
+    workingAssignments[id] = selectedAllianceId;
+  } else {
+    delete workingAssignments[id];
+  }
+
+  applyWorking();
+  saveWorkingToSession();
+  renderAlliancesList();
+}
+
+function territoryPassesFilter(id) {
+  const type = getTerritoryType(id);
+  // Территория без категории (новая карта, ещё не настроена) не фильтруется
+  if (!type) return true;
+  // Тип без разбивки по уровням (старые города) — фильтр хранит просто true
+  if (filters[type] === true) return true;
+  const level = getTerritoryLevel(id);
+  return !!(filters[type] && filters[type][level]);
+}
+
+function highlightFiltered() {
+  document.querySelectorAll('.territory').forEach((t) => {
+    if (t.id === ARCADIA_ID) return;
+    t.style.opacity = territoryPassesFilter(t.id) ? '' : '0.25';
+  });
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   НАЗНАЧЕНИЕ СОЮЗА ВЫБРАННЫМ ТЕРРИТОРИЯМ
+   ═══════════════════════════════════════════════════════════════ */
+
+function applyAllianceToSelected(silent = false) {
+  const fail = (msg) => { if (!silent) toast(msg, 'error'); return null; };
+
+  if (!selectedAllianceId) return fail('Выберите союз из списка');
+  const sel = getSelected();
+  if (!sel.length) return fail('Сначала выберите территории кликом на карте');
+  const alliance = workingAlliances.find((a) => a.id === selectedAllianceId);
+  if (!alliance) return fail('Союз не найден');
+
+  if (respectLimits) {
+    const counts = countAllianceTerritories(selectedAllianceId);
+    let addCities = 0, addBastions = 0, addTrade = 0;
+    sel.forEach((id) => {
+      if (workingAssignments[id] === selectedAllianceId) return;
+      const icon = getTerritoryIcon(id);
+      if (icon === 'bastion') addBastions++;
+      else if (icon === 'trade') addTrade++;
+      else addCities++;
+    });
+
+    if (counts.bastions + addBastions > limitBastions) return fail(`Превышен лимит бастионов (${limitBastions})`);
+    if (counts.trade + addTrade > limitTradePosts) return fail(`Превышен лимит торговых постов (${limitTradePosts})`);
+    if (counts.cities + addCities > limitCities) return fail(`Превышен лимит городов (${limitCities})`);
+  }
+
+  sel.forEach((id) => { workingAssignments[id] = selectedAllianceId; });
+  clearSelection();
+  applyWorking();
+  saveWorkingToSession();
+  renderAlliancesList();
+  toast(`Назначено: ${sel.length} → ${alliance.tag}`, 'success');
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   РЕЖИМЫ И ВЫБОР СОЮЗА
+   ═══════════════════════════════════════════════════════════════ */
+
+function setMode(newMode) {
+  mode = newMode;
+  syncFsMode(newMode);
+  clearSelection();
+  renderAll();
+  updateModeUI();
+}
+
+function setSelectedAlliance(id) {
+  selectedAllianceId = id;
+  ['alliance-select', 'fs-alliance-select'].forEach((elId) => {
+    const el = document.getElementById(elId);
+    if (el) el.value = id || '';
+  });
+}
+
+function setAdjacencyMode(val) {
+  adjacencyMode = val;
+  syncFsAdjacency(val);
+}
+
+function updateModeUI() {
+  const isTerritoryMode = mode === MODES.territoryToAlliance;
+  ['selection-controls', 'btn-clear-selected', 'fs-selection-controls', 'fs-btn-clear-selected']
+    .forEach((id) => document.getElementById(id)?.classList.toggle('hidden', !isTerritoryMode));
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   РЕЖИМ НАДПИСЕЙ / ПЕРЕТАСКИВАНИЕ / СЛАЙДЕРЫ
+   ═══════════════════════════════════════════════════════════════ */
+
+/** Единая точка синхронизации слайдеров обеих панелей. */
+function updateSlidersFromSelection() {
+  syncLabelSliders({ panelId: 'label-controls-panel', disableWhenEmpty: true, enabled: labelEditMode });
+}
+window.updateSlidersFromSelection = updateSlidersFromSelection;
+
+/** Включает/выключает перетаскивание; false — если режим надписей не активен. */
+function enableDragDrop(val) {
+  if (val && !labelEditMode) {
+    toast('Сначала включите «Режим редактирования надписей»', 'info');
+    return false;
+  }
+  setDragMode(val);
+  const fsDD = document.getElementById('fs-chk-drag-drop');
+  if (fsDD) fsDD.checked = val;
+  document.getElementById('fullscreen-edit-panel')?.applyTouchpadState?.();
+  return true;
+}
+
+/** Переключает режим подписей из любого источника (главная или FS-панель). */
+function setLabelEditMode(val) {
+  labelEditMode = val;
+  setLabelEditModeCore(val);
+
+  ['chk-edit-labels-mode', 'fs-chk-edit-labels'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.checked = val;
+  });
+  // Нижняя панель на телефоне и состояние ползунков в FS-панели
+  document.getElementById('fullscreen-edit-panel')?.refreshLabelsMode?.(val);
+  if (!val) enableDragDrop(false);
+
+  clearSelection();
+  updateSlidersFromSelection();
+  toast(val ? 'Режим редактирования надписей включен. Выделяйте территории.' : 'Режим редактирования надписей выключен', 'info');
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   ПРИВЯЗКА ОСНОВНОГО UI
+   ═══════════════════════════════════════════════════════════════ */
+
+function initUIBindings() {
+  document.querySelectorAll('input[name="edit-mode"]').forEach((r) => {
+    r.addEventListener('change', (e) => {
+      if (labelEditMode) {
+        toast('Выключите режим редактирования надписей', 'error');
+        syncFsMode(mode);
+        return;
+      }
+      setMode(e.target.value);
+    });
+  });
+
+  on('btn-logout', 'click', async () => {
+    if (await customConfirm('Выйти? Несохранённые изменения будут потеряны.')) logout();
+  });
+
+  initToolbar();
+  initMapChooser();
+  initFiltersUI();
+  initSelectionControls();
+  initLabelControls();
+  initAllianceControls();
+  initLayoutControls();
+
+  updateModeUI();
+  updateSlidersFromSelection();
+}
+
+function initToolbar() {
+  setupLabelsToggle('btn-toggle-labels');
+  setupUnassignedIconsToggle('btn-toggle-icons');
+
+  on('btn-download', 'click', () => openModal('modal-download'));
+  on('modal-download', 'click', (e) => {
+    const btn = e.target.closest('[data-download]');
+    if (!btn) return;
+    const [theme, kind] = btn.dataset.download.split('-');
+    closeModal('modal-download');
+    exportMapPNG(kind === 'labels', theme);
+  });
+  on('btn-close-download', 'click', () => closeModal('modal-download'));
+
+  const showHiddenCb = document.getElementById('chk-show-hidden');
+  if (showHiddenCb) {
+    showHiddenCb.checked = isHiddenLabelsVisible();
+    showHiddenCb.addEventListener('change', (e) => {
+      toggleHiddenLabelsExternal();
+      toast(e.target.checked ? 'Показан скрытый текст' : 'Скрытый текст выключен', 'info');
+    });
+  }
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   ВЫБОР ВАРИАНТА КАРТЫ (варианты добавляет гл. администратор)
+   ═══════════════════════════════════════════════════════════════ */
+
+function initMapChooser() {
+  updateCurrentMapLabel();
+  on('btn-choose-map', 'click', openMapChooser);
+  on('btn-close-choose-map', 'click', () => closeModal('modal-choose-map'));
+  on('maps-choose-list', 'click', handleChooseMapClick);
+}
+
+/** Название открытого варианта карты (вызывается и после загрузки карты). */
+function updateCurrentMapLabel() {
+  const label = document.getElementById('current-map-name');
+  const map = getActiveMap();
+  if (!label) return;
+  label.innerHTML = map
+    ? `Текущая карта: <b>${escapeHtml(map.name)}</b>`
+    : 'Текущая карта: не выбрана';
+}
+
+async function openMapChooser() {
+  const list = document.getElementById('maps-choose-list');
+  openModal('modal-choose-map');
+  if (!list) return;
+  list.innerHTML = '<p class="text-center text-gray-500 py-4 text-sm">Загрузка...</p>';
+  let maps = [];
+  let activeId = null;
+  try {
+    maps = await listMaps();
+    activeId = await getActiveMapId();
+  } catch (e) {
+    list.innerHTML = `<p class="text-red-500 text-sm">Ошибка списка карт: ${escapeHtml(e.message)}</p>`;
+    return;
+  }
+  // Встроенная карта 217 штата — это вариант «Season 3» (создаётся гл. админом),
+  // отдельный пункт «legacy» больше не показываем.
+  if (!maps.length) {
+    list.innerHTML = '<p class="text-center text-gray-500 py-2 text-sm">Гл. администратор ещё не добавил варианты карт.</p>';
+    return;
+  }
+  list.innerHTML = maps.map((m) => {
+    const isActive = m.id === activeId;
+    return `
+      <button data-map-id="${m.id}" class="w-full text-left border dark:border-gray-700 rounded p-3 mb-2 hover:bg-indigo-50 dark:hover:bg-indigo-900/30 ${isActive ? 'ring-2 ring-indigo-400' : ''}">
+        <div class="flex items-center justify-between gap-2">
+          <span class="font-semibold">${escapeHtml(m.name)}</span>
+          ${isActive ? '<span class="text-[10px] px-1.5 py-0.5 rounded bg-green-600 text-white">выбрана</span>' : ''}
+        </div>
+        <div class="text-xs text-gray-500 mt-1">Территорий: ${m.territoryCount} · настроено: ${m.configuredCount}</div>
+      </button>`;
+  }).join('');
+}
+
+async function handleChooseMapClick(e) {
+  const btn = e.target.closest('[data-map-id]');
+  if (!btn) return;
+  const targetId = btn.dataset.mapId;
+  const activeId = await getActiveMapId().catch(() => null);
+  if (targetId === activeId) { closeModal('modal-choose-map'); return; }
+  if (!await customConfirm('Переключить карту на этот вариант? Карта изменится у всех.')) return;
+  try {
+    await setActiveMapId(targetId);
+    // Рабочая раскладка была привязана к старой карте
+    sessionStorage.removeItem(sessionKey());
+    toast('Вариант карты выбран', 'success');
+    setTimeout(() => { window.location.href = 'manager.html'; }, 400);
+  } catch (err) { toast('Ошибка: ' + err.message, 'error'); }
+}
+
+function initFiltersUI() {
+  redrawFilters();
+  on('btn-filters-all', 'click', () => { setAllFilters(filters, true, getFilterTypes()); redrawFilters(); });
+  on('btn-filters-none', 'click', () => { setAllFilters(filters, false, getFilterTypes()); redrawFilters(); });
+}
+
+/** Перерисовка панели фильтров под типы/категории текущего варианта карты. */
+function redrawFilters() {
+  renderFilterControls('filters-container', filters, highlightFiltered, getFilterTypes());
+  highlightFiltered();
+}
+
+function initSelectionControls() {
+  const adjCb = document.getElementById('chk-adjacency');
+  if (adjCb) {
+    adjCb.addEventListener('change', (e) => {
+      setAdjacencyMode(e.target.checked);
+      toast(adjacencyMode ? 'Режим: только соседние территории' : 'Режим: любые территории', 'info');
+    });
+  }
+
+  const chkLimits = document.getElementById('chk-respect-limits');
+  if (chkLimits) {
+    chkLimits.addEventListener('change', (e) => {
+      respectLimits = e.target.checked;
+      syncLimitUI();
+      saveWorkingToSession();
+    });
+  }
+
+  const limitHandlers = { 'limit-cities': 'cities', 'limit-bastions': 'bastions', 'limit-trade': 'trade' };
+  Object.entries(limitHandlers).forEach(([id, key]) => {
+    on(id, 'input', (e) => applyLimitInput(key, e.target.value));
+  });
+
+  on('alliance-select', 'change', (e) => {
+    setSelectedAlliance(e.target.value || null);
+    if (mode === MODES.territoryToAlliance && selectedAllianceId) applyAllianceToSelected(true);
+  });
+  on('btn-apply-alliance', 'click', () => applyAllianceToSelected(false));
+
+  on('btn-select-all', 'click', () => toast(`Выбрано: ${selectAllFiltered(territoryPassesFilter)}`, 'success'));
+  on('btn-clear-selection', 'click', () => { clearSelection(); toast('Выбор сброшен', 'success'); });
+  on('btn-clear-selected', 'click', clearSelectedAssignments);
+  on('btn-clear-all', 'click', clearAllAssignments);
+  on('btn-clear-filtered', 'click', clearFilteredAssignments);
+}
+
+function applyLimitInput(key, value) {
+  const parsed = parseLimitInput(value);
+  if (key === 'cities') limitCities = parsed;
+  else if (key === 'bastions') limitBastions = parsed;
+  else limitTradePosts = parsed;
+  syncLimitUI();
+  saveWorkingToSession();
+}
+
+function initLabelControls() {
+  on('chk-edit-labels-mode', 'change', (e) => setLabelEditMode(e.target.checked));
+
+  on('chk-drag-drop', 'change', (e) => {
+    if (!enableDragDrop(e.target.checked)) { e.target.checked = false; return; }
+    toast(e.target.checked
+      ? 'Перетаскивание включено. Зажмите выделенную территорию для движения.'
+      : 'Перетаскивание выключено', 'info');
+  });
+
+  on('chk-multi-select', 'change', (e) => { isMultiSelect = e.target.checked; });
+
+  on('btn-label-select-all', 'click', () => {
+    if (!labelEditMode) return toast('Включите режим надписей', 'error');
+    toast(`Выбрано: ${selectAllFiltered(territoryPassesFilter)}`, 'success');
+    updateSlidersFromSelection();
+  });
+  on('btn-label-clear-selection', 'click', () => {
+    clearSelection();
+    toast('Выбор сброшен', 'success');
+    updateSlidersFromSelection();
+  });
+
+  const sliders = { 'lbl-dx': 'dx', 'lbl-dy': 'dy', 'lbl-rot': 'rotation', 'lbl-scale': 'scale' };
+  Object.entries(sliders).forEach(([id, key]) => {
+    on(id, 'input', (e) => patchLabels((cfg) => ({ ...cfg, [key]: parseFloat(e.target.value) })));
+  });
+
+  on('btn-reset-labels', 'click', async () => {
+    const ids = getSelected();
+    if (!ids.length) return toast('Выберите территории', 'error');
+    if (!await customConfirm('Сбросить размещение подписей у выбранных территорий?')) return;
+    await saveLabelSettings(resetLabelCfg(getLabelSettings(), ids), false);
+    updateSlidersFromSelection();
+    toast('Сброшено', 'success');
+  });
+
+  // Сохранение подписей без ожидания «Сохранить раскладку»: сразу пишет
+  // label_settings в Firestore, чтобы правки применились у всех.
+  on('btn-save-labels', 'click', async () => {
+    await saveLabelSettings(getLabelSettings());
+    toast('Настройки подписей сохранены', 'success');
+  });
+}
+
+/** Меняет настройки подписей выбранных территорий (общий mutator). */
+function patchLabels(mutator) {
+  const patched = patchSelectedLabels(mutator);
+  if (!patched) return toast('Сначала выберите территории', 'error');
+  setLabelSettings(patched.settings);
+  return null;
+}
+
+function initAllianceControls() {
+  on('btn-add-alliance', 'click', () => {
+    openModal('modal-alliance');
+    document.getElementById('al-tag').value = '';
+    document.getElementById('al-name').value = '';
+    document.getElementById('al-color').value = pickUniqueColor(workingAlliances.map((a) => a.color));
+  });
+  on('btn-close-alliance', 'click', () => closeModal('modal-alliance'));
+  on('btn-save-alliance', 'click', saveNewAlliance);
+
+  on('btn-shuffle-colors', 'click', shuffleColors);
+
+  on('btn-save-edit-alliance', 'click', saveEditAlliance);
+  on('btn-close-edit-alliance', 'click', () => {
+    closeModal('modal-edit-alliance');
+    editingAllianceId = null;
+  });
+}
+
+function initLayoutControls() {
+  on('btn-save-layout', 'click', () => {
+    openModal('modal-save');
+    document.getElementById('save-name').value = nowString();
+    document.getElementById('save-desc').value = '';
+  });
+  on('btn-close-save', 'click', () => closeModal('modal-save'));
+  on('btn-do-save', 'click', doSaveLayout);
+
+  on('btn-cancel', 'click', async () => {
+    if (await customConfirm('Несохранённые изменения будут потеряны. Выйти?')) {
+      sessionStorage.removeItem(sessionKey());
+      window.location.href = 'index.html';
+    }
+  });
+
+  on('btn-approve', 'click', async () => {
+    if (session.isMainManager) {
+      if (await customConfirm('Утвердить? Станет видимым для всех.')) doApprove();
+      return;
+    }
+    openModal('modal-submit');
+    document.getElementById('submit-name').value = nowString();
+    document.getElementById('submit-desc').value = '';
+  });
+  on('btn-close-submit', 'click', () => closeModal('modal-submit'));
+  on('btn-do-submit', 'click', doSubmitForApproval);
+
+  on('btn-load-layouts', 'click', showLayoutsModal);
+  on('btn-close-layouts', 'click', () => closeModal('modal-layouts'));
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   ОЧИСТКА НАЗНАЧЕНИЙ (общие для обеих панелей)
+   ═══════════════════════════════════════════════════════════════ */
+
+function clearSelectedAssignments() {
+  const sel = getSelected();
+  if (!sel.length) return toast('Ничего не выбрано', 'error');
+  sel.forEach((id) => delete workingAssignments[id]);
+  clearSelection();
+  afterAssignmentsChanged('Очищено выбранное');
+}
+
+async function clearAllAssignments() {
+  if (!await customConfirm('Очистить все назначения?')) return;
+  workingAssignments = {};
+  clearSelection();
+  afterAssignmentsChanged('Очищено всё');
+}
+
+async function clearFilteredAssignments() {
+  if (!await customConfirm('Очистить территории по фильтрам?')) return;
+  const ids = getFilteredTerritories(filters);
+  ids.forEach((id) => delete workingAssignments[id]);
+  afterAssignmentsChanged(`Очищено ${ids.length}`);
+}
+
+function afterAssignmentsChanged(message) {
+  applyWorking();
+  saveWorkingToSession();
+  renderAlliancesList();
+  toast(message, 'success');
+}
+
+function shuffleColors() {
+  if (!workingAlliances.length) return toast('Нет союзов', 'error');
+  shuffleAllianceColors(workingAlliances);
+  saveWorkingToSession();
+  renderAll();
+  return null;
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   ОТРИСОВКА СПИСКОВ
+   ═══════════════════════════════════════════════════════════════ */
+
+function renderAll() {
+  applyWorking();
+  renderAlliancesList();
+  renderAllianceSelect(workingAlliances, selectedAllianceId);
+  highlightFiltered();
+}
+
+function renderAlliancesList() {
+  renderAlliancesRanking('alliances-ranking', workingAlliances, {
+    stats: computeAllianceStats(workingAssignments),
+    incomes: computeAllianceIncomes(workingAssignments),
+    bonuses: computeAllianceBonuses(workingAssignments),
+    layout: 'card',
+    emptyText: 'Нет союзов. Нажмите «Добавить союз».',
+    onMoveRank: moveRank,
+    onEdit: editAlliance,
+    onDelete: deleteAlliance,
+    showOnMap: 'select',
+    onShowOnMap: (id) => {
+      // workingAssignments — источник истины в кабинете (может отличаться от
+      // загруженных данных до сохранения), поэтому передаём его явно.
+      const count = selectAllianceTerritories(id, { assignments: workingAssignments });
+      updateSlidersFromSelection();
+      scrollToMap('map-container');
+      if (count) focusAllianceTerritories(id, { assignments: workingAssignments });
+      toast(count ? `Выделено территорий: ${count}` : 'У этого союза нет территорий', count ? 'success' : 'error');
+    },
+  });
+}
+
+function moveRank(id, dir) {
+  const idx = workingAlliances.findIndex((a) => a.id === id);
+  const newIdx = idx + dir;
+  if (idx < 0 || newIdx < 0 || newIdx >= workingAlliances.length) return;
+  [workingAlliances[idx], workingAlliances[newIdx]] = [workingAlliances[newIdx], workingAlliances[idx]];
+  renumberRanks(workingAlliances);
+  saveWorkingToSession();
+  renderAlliancesList();
+  renderAllianceSelect(workingAlliances, selectedAllianceId);
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   СОЮЗЫ: создание / правка / удаление
+   ═══════════════════════════════════════════════════════════════ */
+
+function saveNewAlliance() {
+  const checked = validateTag(document.getElementById('al-tag').value, workingAlliances);
+  if (!checked.ok) return toast(checked.error, 'error');
+
+  let color = document.getElementById('al-color').value;
+  if (!color || color === '#000000') color = pickUniqueColor(workingAlliances.map((a) => a.color));
+
+  workingAlliances.push({
+    id: createAllianceId(),
+    tag: checked.tag,
+    name: document.getElementById('al-name').value.trim(),
+    color,
+    rank: workingAlliances.length + 1,
+  });
+  saveWorkingToSession();
+  closeModal('modal-alliance');
+  renderAll();
+  toast('Союз добавлен', 'success');
+}
+
+function editAlliance(id) {
+  const a = workingAlliances.find((x) => x.id === id);
+  if (!a) return;
+  editingAllianceId = id;
+  document.getElementById('edit-al-tag').value = a.tag || '';
+  document.getElementById('edit-al-name').value = a.name || '';
+  document.getElementById('edit-al-color').value = a.color || '#3b82f6';
+  openModal('modal-edit-alliance');
+}
+
+function saveEditAlliance() {
+  const a = workingAlliances.find((x) => x.id === editingAllianceId);
+  if (!a) return;
+
+  const checked = validateTag(document.getElementById('edit-al-tag').value, workingAlliances, editingAllianceId);
+  if (!checked.ok) return toast(checked.error, 'error');
+
+  a.tag = checked.tag;
+  a.name = document.getElementById('edit-al-name').value.trim();
+  a.color = document.getElementById('edit-al-color').value;
+  saveWorkingToSession();
+  closeModal('modal-edit-alliance');
+  editingAllianceId = null;
+  renderAll();
+  toast('Союз обновлён', 'success');
+}
+
+async function deleteAlliance(id) {
+  if (!await customConfirm('Удалить союз?')) return;
+  workingAlliances = workingAlliances.filter((a) => a.id !== id);
+  renumberRanks(workingAlliances);
+  Object.keys(workingAssignments).forEach((k) => { if (workingAssignments[k] === id) delete workingAssignments[k]; });
+  if (selectedAllianceId === id) selectedAllianceId = null;
+  saveWorkingToSession();
+  renderAll();
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   ПОЛНОЭКРАННАЯ ПАНЕЛЬ — единая реализация из fs-panel.js
+   ═══════════════════════════════════════════════════════════════ */
+
+function initFsPanel() {
+  createFsPanel({
+    containerId: 'map-container',
+    features: { limits: true, dragDrop: true },
+    isVisible: () => ({ labels: isLabelsVisible(), icons: isUnassignedIconsVisible() }),
+    isEditMode: () => isMapEditMode(),
+    onSetEditMode: (val) => {
+      setMapEditMode(val);
+      if (!val) clearSelection();
+      return true;
+    },
+
+    onSetMode: (m) => {
+      if (labelEditMode) {
+        toast('Выключите режим редактирования надписей', 'error');
+        syncFsMode(mode);
+        return;
+      }
+      setMode(m);
+    },
+    onSetAlliance: (id) => {
+      setSelectedAlliance(id);
+      if (mode === MODES.territoryToAlliance && id) applyAllianceToSelected(true);
+    },
+    onApplyAlliance: () => applyAllianceToSelected(false),
+    onSetAdjacency: (val) => setAdjacencyMode(val),
+    onSetRespectLimits: (val) => { respectLimits = val; syncLimitUI(); saveWorkingToSession(); },
+    onLimitInput: applyLimitInput,
+    onSelectAll: () => selectAllFiltered(territoryPassesFilter),
+    onClearSelection: () => clearSelection(),
+    onClearSelected: clearSelectedAssignments,
+    onClearAll: clearAllAssignments,
+    onClearFiltered: clearFilteredAssignments,
+    onShuffleColors: () => shuffleColors(),
+    onSetEditLabels: (val) => setLabelEditMode(val),
+    onSetHiddenLabels: (val) => {
+      // Как в основной панели: режим надписей показывает скрытый текст
+      setHiddenLabelsVisible(val);
+      const cb = document.getElementById('chk-show-hidden');
+      if (cb) cb.checked = isHiddenLabelsVisible();
+    },
+    onSetDragDrop: (val) => enableDragDrop(val),
+    onPatchLabels: (mutator) => { patchLabels(mutator); },
+    onResetLabels: async (ids) => { await saveLabelSettings(resetLabelCfg(getLabelSettings(), ids), false); },
+    onSaveLabels: async () => { await saveLabelSettings(getLabelSettings()); },
+    onSyncSliders: () => updateSlidersFromSelection(),
+    isLabelEditMode: () => labelEditMode,
+  });
+
+  // Панель создаётся скрытой — переносим в неё текущий режим и лимиты
+  syncFsMode(mode);
+  syncLimitUI();
+
+  // map-core дергает этот хук при клике по кнопкам тулбара, чтобы FS-панель
+  // перекрасила свои переключатели «Подписи»/«Иконки» в актуальное состояние.
+  window.updateFsVisualToggles = () =>
+    document.getElementById('fullscreen-edit-panel')?.refreshVisualToggles?.();
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   РАСКЛАДКИ: сохранение, утверждение, загрузка
+   ═══════════════════════════════════════════════════════════════ */
 
 async function updateLayoutOrCreate(updateData, fallbackFullData) {
   if (savedLayoutId) {
@@ -306,656 +948,24 @@ async function updateLayoutOrCreate(updateData, fallbackFullData) {
   return savedLayoutId;
 }
 
-function onTerritoryClick(id, el) {
-  if (!mapReady) return;
-  if (id === 'A') return;
-  if (!territoryPassesFilter(id)) { toast('Территория скрыта фильтрами', 'error'); return; }
-
-  if (mode === 'territory-to-alliance') {
-    const isSel = el.classList.contains('selected');
-    if (!isSel && adjacencyMode) {
-      const selected = getSelected();
-      if (!canSelectWithAdjacency(id, selected, true)) {
-        toast('Можно выбирать только соседние территории', 'error');
-        return;
-      }
-    }
-    selectTerritory(id, !isSel);
-  } else {
-    if (!selectedAllianceId) { toast('Сначала выберите союз', 'error'); return; }
-    const isRemoving = workingAssignments[id] === selectedAllianceId;
-    
-    if (!isRemoving) {
-      // ⭐ Проверка лимитов
-      if (respectLimits) {
-        const counts = countAllianceTerritories(selectedAllianceId);
-        const type = getTerritoryType(id);
-        if (type === 'B' && counts.bastions >= limitBastions) {
-          toast(`Лимит бастионов для этого союза достигнут (${limitBastions})`, 'error'); return;
-        }
-        if (type === 'T' && counts.trade >= limitTradePosts) {
-          toast(`Лимит торговых постов для этого союза достигнут (${limitTradePosts})`, 'error'); return;
-        }
-        if (CITY_TYPES.includes(type) && counts.cities >= limitCities) {
-          toast(`Лимит городов для этого союза достигнут (${limitCities})`, 'error'); return;
-        }
-      }
-
-      // ⭐ Проверка соседства
-      if (adjacencyMode) {
-        const allianceTerrs = Object.keys(workingAssignments).filter(k => workingAssignments[k] === selectedAllianceId);
-        if (allianceTerrs.length > 0) {
-          if (!canSelectWithAdjacency(id, allianceTerrs, true)) {
-            toast('Территория должна граничить с уже назначенными территориями этого союза', 'error');
-            return;
-          }
-        }
-      }
-    }
-
-    if (isRemoving) {
-      delete workingAssignments[id];
-    } else {
-      workingAssignments[id] = selectedAllianceId;
-    }
-    applyWorking();
-    saveWorkingToSession();
-    renderAlliancesList();
-  }
-}
-
-function territoryPassesFilter(id) {
-  const type = getTerritoryType(id);
-  if (type === 'B' || type === 'T') {
-    const level = getTerritoryLevel(id);
-    return !!(filters[type] && filters[type][level]);
-  }
-  return !!filters[type];
-}
-
-function applyAllianceToSelected(silent = false) {
-  if (!selectedAllianceId) {
-    if (!silent) toast('Выберите союз из списка', 'error');
-    return;
-  }
-  const sel = getSelected();
-  if (!sel.length) {
-    if (!silent) toast('Сначала выберите территории кликом на карте', 'error');
-    return;
-  }
-  const alliance = workingAlliances.find(a => a.id === selectedAllianceId);
-  if (!alliance) { if (!silent) toast('Союз не найден', 'error'); return; }
-
-  // Пакетная проверка лимитов
-  if (respectLimits) {
-    const counts = countAllianceTerritories(selectedAllianceId);
-    let addCities = 0, addBastions = 0, addTrade = 0;
-    sel.forEach(id => {
-      if (workingAssignments[id] === selectedAllianceId) return;
-      const type = getTerritoryType(id);
-      if (type === 'B') addBastions++;
-      else if (type === 'T') addTrade++;
-      else addCities++;
-    });
-
-    if (counts.bastions + addBastions > limitBastions) {
-      if (!silent) toast(`Превышен лимит бастионов (${limitBastions})`, 'error'); return;
-    }
-    if (counts.trade + addTrade > limitTradePosts) {
-      if (!silent) toast(`Превышен лимит торговых постов (${limitTradePosts})`, 'error'); return;
-    }
-    if (counts.cities + addCities > limitCities) {
-      if (!silent) toast(`Превышен лимит городов (${limitCities})`, 'error'); return;
-    }
-  }
-
-  sel.forEach(id => { workingAssignments[id] = selectedAllianceId; });
-  clearSelection();
-  applyWorking();
-  saveWorkingToSession();
-  renderAlliancesList();
-  toast(`Назначено: ${sel.length} → ${alliance.tag}`, 'success');
-}
-
-function setMode(newMode) {
-  mode = newMode;
-  document.querySelectorAll('input[name="edit-mode"], input[name="fs-edit-mode"]').forEach(r => {
-    r.checked = (r.value === mode);
-  });
-  clearSelection();
-  renderAll();
-  updateModeUI();
-}
-
-function setSelectedAlliance(id) {
-  selectedAllianceId = id;
-  const mainSel = document.getElementById('alliance-select');
-  const fsSel = document.getElementById('fs-alliance-select');
-  if (mainSel) mainSel.value = id || '';
-  if (fsSel) fsSel.value = id || '';
-}
-
-function setAdjacencyMode(val) {
-  adjacencyMode = val;
-  const mainChk = document.getElementById('chk-adjacency');
-  const fsChk = document.getElementById('fs-chk-adjacency');
-  if (mainChk) mainChk.checked = val;
-  if (fsChk) fsChk.checked = val;
-}
-
-function updateModeUI() {
-  const isTerritoryMode = mode === 'territory-to-alliance';
-  
-  const selControls = document.getElementById('selection-controls');
-  const clearSel = document.getElementById('btn-clear-selected');
-  if (selControls) selControls.classList.toggle('hidden', !isTerritoryMode);
-  if (clearSel) clearSel.classList.toggle('hidden', !isTerritoryMode);
-
-  const fsSelControls = document.getElementById('fs-selection-controls');
-  const fsClearSel = document.getElementById('fs-btn-clear-selected');
-  if (fsSelControls) fsSelControls.classList.toggle('hidden', !isTerritoryMode);
-  if (fsClearSel) fsClearSel.classList.toggle('hidden', !isTerritoryMode);
-}
-
-function initUIBindings() {
-  const on = (id, ev, fn) => {
-    const el = document.getElementById(id);
-    if (!el) { console.warn('Не найден элемент:', id); return; }
-    el.addEventListener(ev, fn);
+function layoutPayload(name, description, status) {
+  return {
+    name, description,
+    authorId: session.keyId, authorName: session.name,
+    date: serverTimestamp(),
+    status,
+    data: { alliances: workingAlliances, assignments: workingAssignments },
   };
-
-  document.querySelectorAll('input[name="edit-mode"]').forEach(r => {
-    r.addEventListener('change', e => setMode(e.target.value));
-  });
-
-  on('btn-toggle-labels', 'click', () => {
-    const l = document.getElementById('labels');
-    if (l) toggleLabels(l.style.display === 'none');
-  });
-  on('btn-download', 'click', () => document.getElementById('modal-download').classList.remove('hidden'));
-  document.getElementById('modal-download').addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-download]');
-    if (!btn) return;
-    const [theme, mode] = btn.dataset.download.split('-');
-    document.getElementById('modal-download').classList.add('hidden');
-    exportMapPNG(mode === 'labels', theme);
-  });
-  on('btn-close-download', 'click', () => document.getElementById('modal-download').classList.add('hidden'));
-
-  renderFilters();
-
-  on('btn-filters-all', 'click', () => {
-    for (const [t, cfg] of Object.entries(getTerritoryTypes())) {
-      if (cfg.subs) cfg.levels.forEach(l => filters[t][l] = true);
-      else filters[t] = true;
-    }
-    renderFilters(); highlightFiltered();
-  });
-  on('btn-filters-none', 'click', () => {
-    for (const [t, cfg] of Object.entries(getTerritoryTypes())) {
-      if (cfg.subs) cfg.levels.forEach(l => filters[t][l] = false);
-      else filters[t] = false;
-    }
-    renderFilters(); highlightFiltered();
-  });
-
-  const adjCb = document.getElementById('chk-adjacency');
-  if (adjCb) adjCb.addEventListener('change', e => {
-    setAdjacencyMode(e.target.checked);
-    toast(adjacencyMode ? 'Режим: только соседние территории' : 'Режим: любые территории', 'info');
-  });
-
-  // ⭐ Привязка чекбоксов лимитов
-  const chkLimits = document.getElementById('chk-respect-limits');
-  if (chkLimits) chkLimits.addEventListener('change', e => { respectLimits = e.target.checked; syncLimitUI(); saveWorkingToSession(); });
-
-  // ⭐ Привязка полей ввода лимитов
-  on('limit-cities', 'input', e => { limitCities = parseLimitInput(e.target.value); syncLimitUI(); saveWorkingToSession(); });
-  on('limit-bastions', 'input', e => { limitBastions = parseLimitInput(e.target.value); syncLimitUI(); saveWorkingToSession(); });
-  on('limit-trade', 'input', e => { limitTradePosts = parseLimitInput(e.target.value); syncLimitUI(); saveWorkingToSession(); });
-
-  on('btn-select-all', 'click', () => {
-    const count = selectAllFiltered(id => territoryPassesFilter(id));
-    toast(`Выбрано: ${count}`, 'success');
-  });
-  on('btn-clear-selection', 'click', () => { clearSelection(); toast('Выбор сброшен', 'success'); });
-
-  on('btn-add-alliance', 'click', () => {
-    document.getElementById('modal-alliance').classList.remove('hidden');
-    document.getElementById('al-tag').value = '';
-    document.getElementById('al-name').value = '';
-    const usedColors = workingAlliances.map(a => a.color);
-    document.getElementById('al-color').value = pickUniqueColor(usedColors);
-  });
-  on('btn-close-alliance', 'click', () => document.getElementById('modal-alliance').classList.add('hidden'));
-  on('btn-save-alliance', 'click', saveNewAlliance);
-
-  on('btn-shuffle-colors', 'click', async () => {
-    if (!workingAlliances.length) return toast('Нет союзов', 'error');
-    if (!await customConfirm('Перемешать цвета всех союзов?')) return;
-    const used = [];
-    workingAlliances.forEach(a => {
-      a.color = pickUniqueColor(used);
-      used.push(a.color);
-    });
-    saveWorkingToSession();
-    renderAll();
-    toast('Цвета перемешаны', 'success');
-  });
-
-  on('btn-save-edit-alliance', 'click', saveEditAlliance);
-  on('btn-close-edit-alliance', 'click', () => {
-    document.getElementById('modal-edit-alliance').classList.add('hidden');
-    editingAllianceId = null;
-  });
-
-  on('alliance-select', 'change', e => {
-    setSelectedAlliance(e.target.value || null);
-    if (mode === 'territory-to-alliance' && selectedAllianceId) {
-      applyAllianceToSelected(true);
-    }
-  });
-  on('btn-apply-alliance', 'click', () => applyAllianceToSelected(false));
-
-  on('btn-clear-selected', 'click', () => {
-    const sel = getSelected();
-    if (!sel.length) return toast('Ничего не выбрано', 'error');
-    sel.forEach(id => delete workingAssignments[id]);
-    clearSelection(); applyWorking(); saveWorkingToSession();
-    renderAlliancesList();
-    toast('Очищено выбранное', 'success');
-  });
-
-  on('btn-clear-all', 'click', async () => {
-    if (!await customConfirm('Очистить все назначения?')) return;
-    workingAssignments = {}; clearSelection(); applyWorking(); saveWorkingToSession();
-    renderAlliancesList();
-    toast('Очищено всё', 'success');
-  });
-
-  on('btn-clear-filtered', 'click', async () => {
-    if (!await customConfirm('Очистить территории по фильтрам?')) return;
-    const ids = getFilteredTerritories(filters);
-    ids.forEach(id => delete workingAssignments[id]);
-    applyWorking(); saveWorkingToSession();
-    renderAlliancesList();
-    toast(`Очищено ${ids.length}`, 'success');
-  });
-
-  on('btn-save-layout', 'click', () => {
-    document.getElementById('modal-save').classList.remove('hidden');
-    document.getElementById('save-name').value = nowString();
-    document.getElementById('save-desc').value = '';
-  });
-  on('btn-close-save', 'click', () => document.getElementById('modal-save').classList.add('hidden'));
-  on('btn-do-save', 'click', doSaveLayout);
-
-  on('btn-cancel', 'click', async () => {
-    if (await customConfirm('Несохранённые изменения будут потеряны. Выйти?')) {
-      sessionStorage.removeItem('ts_working_' + session.keyId);
-      window.location.href = 'index.html';
-    }
-  });
-
-  on('btn-approve', 'click', async () => {
-    if (session.isMainManager) {
-      if (await customConfirm('Утвердить? Станет видимым для всех.')) doApprove();
-    } else {
-      document.getElementById('modal-submit').classList.remove('hidden');
-      document.getElementById('submit-name').value = nowString();
-      document.getElementById('submit-desc').value = '';
-    }
-  });
-  on('btn-close-submit', 'click', () => document.getElementById('modal-submit').classList.add('hidden'));
-  on('btn-do-submit', 'click', doSubmitForApproval);
-
-  on('btn-load-layouts', 'click', showLayoutsModal);
-  on('btn-close-layouts', 'click', () => document.getElementById('modal-layouts').classList.add('hidden'));
-
-  updateModeUI();
-  try { setupUnassignedIconsToggle('btn-toggle-icons'); } catch (e) { console.warn('setupUnassignedIconsToggle:', e); }
-}
-
-function updateFsVisualToggles() {
-  const fsBtnLabels = document.getElementById('fs-btn-labels');
-  const fsBtnIcons = document.getElementById('fs-btn-icons');
-  if (fsBtnLabels) {
-    const isVis = isLabelsVisible();
-    fsBtnLabels.className = isVis ? 'px-2 py-1 bg-green-600 text-white text-xs rounded' : 'px-2 py-1 bg-gray-200 dark:bg-gray-700 text-xs rounded text-gray-700 dark:text-gray-200';
-  }
-  if (fsBtnIcons) {
-    const isVis = isUnassignedIconsVisible();
-    fsBtnIcons.className = isVis ? 'px-2 py-1 bg-indigo-600 text-white text-xs rounded' : 'px-2 py-1 bg-gray-200 dark:bg-gray-700 text-xs rounded text-gray-700 dark:text-gray-200';
-  }
-}
-window.updateFsVisualToggles = updateFsVisualToggles;
-
-function initFullscreenPanelControls() {
-  const panel = document.getElementById('fullscreen-edit-panel');
-  if (!panel) return;
-
-  const closeBtn = document.getElementById('btn-close-fullscreen-panel');
-  if (closeBtn) {
-    closeBtn.addEventListener('click', () => {
-      const toolsBtn = document.querySelector('.map-controls [data-action="toggleFullscreenEdit"]');
-      if (toolsBtn) toolsBtn.click();
-    });
-  }
-
-  panel.querySelectorAll('input[name="fs-edit-mode"]').forEach(r => {
-    r.addEventListener('change', e => setMode(e.target.value));
-  });
-
-  const fsAdj = document.getElementById('fs-chk-adjacency');
-  if (fsAdj) fsAdj.addEventListener('change', e => {
-    setAdjacencyMode(e.target.checked);
-    toast(adjacencyMode ? 'Режим: только соседние территории' : 'Режим: любые территории', 'info');
-  });
-
-  // Привязка лимитов в fullscreen
-  const fsChkLimits = document.getElementById('fs-chk-respect-limits');
-  if (fsChkLimits) fsChkLimits.addEventListener('change', e => { respectLimits = e.target.checked; syncLimitUI(); saveWorkingToSession(); });
-  
-  const fsLimC = document.getElementById('fs-limit-cities');
-  if (fsLimC) fsLimC.addEventListener('input', e => { limitCities = parseLimitInput(e.target.value); syncLimitUI(); saveWorkingToSession(); });
-  const fsLimB = document.getElementById('fs-limit-bastions');
-  if (fsLimB) fsLimB.addEventListener('input', e => { limitBastions = parseLimitInput(e.target.value); syncLimitUI(); saveWorkingToSession(); });
-  const fsLimT = document.getElementById('fs-limit-trade');
-  if (fsLimT) fsLimT.addEventListener('input', e => { limitTradePosts = parseLimitInput(e.target.value); syncLimitUI(); saveWorkingToSession(); });
-
-  const fsSel = document.getElementById('fs-alliance-select');
-  if (fsSel) {
-    fsSel.addEventListener('change', e => {
-      setSelectedAlliance(e.target.value || null);
-      if (mode === 'territory-to-alliance' && selectedAllianceId) applyAllianceToSelected(true);
-    });
-  }
-
-  const fsApply = document.getElementById('fs-btn-apply-alliance');
-  if (fsApply) fsApply.addEventListener('click', () => applyAllianceToSelected(false));
-
-  const fsSelectAll = document.getElementById('fs-btn-select-all');
-  if (fsSelectAll) fsSelectAll.addEventListener('click', () => {
-    const count = selectAllFiltered(id => territoryPassesFilter(id));
-    toast(`Выбрано: ${count}`, 'success');
-  });
-
-  const fsClearSel = document.getElementById('fs-btn-clear-selection');
-  if (fsClearSel) fsClearSel.addEventListener('click', () => { clearSelection(); toast('Выбор сброшен', 'success'); });
-
-  const fsClearSelected = document.getElementById('fs-btn-clear-selected');
-  if (fsClearSelected) fsClearSelected.addEventListener('click', () => {
-    const sel = getSelected();
-    if (!sel.length) return toast('Ничего не выбрано', 'error');
-    sel.forEach(id => delete workingAssignments[id]);
-    clearSelection(); applyWorking(); saveWorkingToSession(); renderAlliancesList();
-    toast('Очищено выбранное', 'success');
-  });
-
-  const fsClearAll = document.getElementById('fs-btn-clear-all');
-  if (fsClearAll) fsClearAll.addEventListener('click', async () => {
-    if (!await customConfirm('Очистить все назначения?')) return;
-    workingAssignments = {}; clearSelection(); applyWorking(); saveWorkingToSession(); renderAlliancesList();
-    toast('Очищено всё', 'success');
-  });
-
-  const fsClearFiltered = document.getElementById('fs-btn-clear-filtered');
-  if (fsClearFiltered) fsClearFiltered.addEventListener('click', async () => {
-    if (!await customConfirm('Очистить территории по фильтрам?')) return;
-    const ids = getFilteredTerritories(filters);
-    ids.forEach(id => delete workingAssignments[id]);
-    applyWorking(); saveWorkingToSession(); renderAlliancesList();
-    toast(`Очищено ${ids.length}`, 'success');
-  });
-
-  const fsShuffle = document.getElementById('fs-btn-shuffle-colors');
-  if (fsShuffle) {
-    fsShuffle.addEventListener('click', async () => {
-      if (!workingAlliances.length) return toast('Нет союзов', 'error');
-      if (!await customConfirm('Перемешать цвета всех союзов?')) return;
-      const used = [];
-      workingAlliances.forEach(a => {
-        a.color = pickUniqueColor(used);
-        used.push(a.color);
-      });
-      saveWorkingToSession();
-      renderAll();
-      toast('Цвета перемешаны', 'success');
-    });
-  }
-
-  const fsBtnLabels = document.getElementById('fs-btn-labels');
-  const fsBtnIcons = document.getElementById('fs-btn-icons');
-  updateFsVisualToggles();
-
-  if (fsBtnLabels) {
-    fsBtnLabels.addEventListener('click', () => {
-      toggleLabelsExternal();
-      updateFsVisualToggles();
-    });
-  }
-
-  if (fsBtnIcons) {
-    fsBtnIcons.addEventListener('click', () => {
-      toggleIconsExternal();
-      updateFsVisualToggles();
-    });
-  }
-
-  updateModeUI();
-  renderAllianceSelect();
-}
-
-function renderFilters() {
-  const container = document.getElementById('filters-container');
-  if (!container) return;
-  const types = getTerritoryTypes();
-  let html = '';
-  for (const [t, cfg] of Object.entries(types)) {
-    if (cfg.subs) {
-      const sub = filters[t] || {};
-      html += `
-        <div class="mb-2">
-          <label class="flex items-center font-semibold mb-1">
-            <input type="checkbox" class="filter-group mr-2" data-type="${t}" ${Object.values(sub).some(v => v) ? 'checked' : ''}>
-            ${cfg.label}
-          </label>
-          <div class="ml-5 space-y-0.5">
-            ${cfg.levels.map(l => `
-              <label class="flex items-center">
-                <input type="checkbox" class="filter-level mr-2" data-type="${t}" data-level="${l}" ${sub[l] ? 'checked' : ''}>
-                ${cfg.label} ${l} ур.
-              </label>
-            `).join('')}
-          </div>
-        </div>`;
-    } else {
-      html += `<label class="flex items-center mb-1"><input type="checkbox" class="filter-flat mr-2" data-type="${t}" ${filters[t] ? 'checked' : ''}>${cfg.label}</label>`;
-    }
-  }
-  container.innerHTML = html;
-
-  container.querySelectorAll('.filter-flat').forEach(cb => {
-    cb.addEventListener('change', () => { filters[cb.dataset.type] = cb.checked; highlightFiltered(); });
-  });
-  container.querySelectorAll('.filter-group').forEach(cb => {
-    cb.addEventListener('change', () => {
-      const t = cb.dataset.type;
-      if (!filters[t]) filters[t] = {};
-      getTerritoryTypes()[t].levels.forEach(l => filters[t][l] = cb.checked);
-      renderFilters(); highlightFiltered();
-    });
-  });
-  container.querySelectorAll('.filter-level').forEach(cb => {
-    cb.addEventListener('change', () => {
-      const t = cb.dataset.type;
-      if (!filters[t]) filters[t] = {};
-      filters[t][cb.dataset.level] = cb.checked;
-      highlightFiltered();
-    });
-  });
-}
-
-function highlightFiltered() {
-  document.querySelectorAll('.territory').forEach(t => {
-    if (t.id === 'A') return;
-    t.style.opacity = territoryPassesFilter(t.id) ? '' : '0.25';
-  });
-}
-
-function renderAll() {
-  applyWorking();
-  renderAlliancesList();
-  renderAllianceSelect();
-  highlightFiltered();
-}
-
-function renderAlliancesList() {
-  const list = document.getElementById('alliances-ranking');
-  if (!list) return;
-  if (!workingAlliances.length) {
-    list.innerHTML = '<p class="text-center text-gray-500 py-2 text-sm">Нет союзов. Нажмите «Добавить союз».</p>';
-    return;
-  }
-
-  const stats = computeAllianceStats(workingAssignments);
-
-  list.innerHTML = workingAlliances.map((a, i) => {
-    const s = stats[a.id] || { bastions: 0, general: 0, trade: 0, total: 0 };
-    return `
-      <div class="flex items-center gap-1 p-2 bg-white dark:bg-gray-800 rounded shadow-sm border dark:border-gray-700">
-        <span class="w-3 h-3 rounded-full flex-shrink-0" style="background:${a.color}"></span>
-        <span class="font-bold w-6 text-sm">${i + 1}</span>
-        <div class="flex-1 min-w-0">
-          <div class="flex items-baseline gap-1">
-            <span class="font-mono font-semibold text-sm">${a.tag}</span>
-            <span class="text-xs text-gray-500 truncate">${a.name || ''}</span>
-          </div>
-          <div class="text-[10px] text-gray-500 dark:text-gray-400 flex flex-wrap gap-x-2 gap-y-0.5">
-            <span><b class="text-gray-700 dark:text-gray-200">${s.total}</b> всего</span>
-            <span>Б:<b class="text-gray-700 dark:text-gray-200">${s.bastions}</b></span>
-            <span>Г:<b class="text-gray-700 dark:text-gray-200">${s.general}</b></span>
-            <span>Т:<b class="text-gray-700 dark:text-gray-200">${s.trade}</b></span>
-          </div>
-        </div>
-        <button class="rank-up text-blue-500 px-1 disabled:opacity-30" data-id="${a.id}" ${i === 0 ? 'disabled' : ''}><i class="fas fa-arrow-up"></i></button>
-        <button class="rank-down text-blue-500 px-1 disabled:opacity-30" data-id="${a.id}" ${i === workingAlliances.length - 1 ? 'disabled' : ''}><i class="fas fa-arrow-down"></i></button>
-        <button class="edit-alliance text-yellow-600 px-1" data-id="${a.id}"><i class="fas fa-pen"></i></button>
-        <button class="del-alliance text-red-500 px-1" data-id="${a.id}"><i class="fas fa-trash"></i></button>
-      </div>`;
-  }).join('');
-
-  list.querySelectorAll('.rank-up').forEach(b => b.addEventListener('click', () => moveRank(b.dataset.id, -1)));
-  list.querySelectorAll('.rank-down').forEach(b => b.addEventListener('click', () => moveRank(b.dataset.id, 1)));
-  list.querySelectorAll('.edit-alliance').forEach(b => b.addEventListener('click', () => editAlliance(b.dataset.id)));
-  list.querySelectorAll('.del-alliance').forEach(b => b.addEventListener('click', () => deleteAlliance(b.dataset.id)));
-}
-
-function renderAllianceSelect() {
-  const options = '<option value="">— Выберите —</option>' +
-    workingAlliances.map(a => `<option value="${a.id}">${a.tag}${a.name ? ' — ' + a.name : ''}</option>`).join('');
-
-  const mainSel = document.getElementById('alliance-select');
-  if (mainSel) {
-    const cur = mainSel.value;
-    mainSel.innerHTML = options;
-    if (workingAlliances.some(a => a.id === cur)) mainSel.value = cur;
-    if (selectedAllianceId && workingAlliances.some(a => a.id === selectedAllianceId)) mainSel.value = selectedAllianceId;
-  }
-
-  const fsSel = document.getElementById('fs-alliance-select');
-  if (fsSel) {
-    const cur = fsSel.value;
-    fsSel.innerHTML = options;
-    if (workingAlliances.some(a => a.id === cur)) fsSel.value = cur;
-    if (selectedAllianceId && workingAlliances.some(a => a.id === selectedAllianceId)) fsSel.value = selectedAllianceId;
-  }
-}
-
-function moveRank(id, dir) {
-  const idx = workingAlliances.findIndex(a => a.id === id);
-  if (idx < 0) return;
-  const newIdx = idx + dir;
-  if (newIdx < 0 || newIdx >= workingAlliances.length) return;
-  [workingAlliances[idx], workingAlliances[newIdx]] = [workingAlliances[newIdx], workingAlliances[idx]];
-  workingAlliances.forEach((a, i) => a.rank = i + 1);
-  saveWorkingToSession(); renderAlliancesList(); renderAllianceSelect();
-}
-
-async function saveNewAlliance() {
-  const tag = document.getElementById('al-tag').value.trim().toUpperCase();
-  const name = document.getElementById('al-name').value.trim();
-  let color = document.getElementById('al-color').value;
-  if (!/^[A-ZА-ЯЁ0-9]{3}$/.test(tag)) return toast('Тег — ровно 3 символа', 'error');
-  if (workingAlliances.some(a => a.tag === tag)) return toast('Тег уже используется', 'error');
-
-  const usedColors = workingAlliances.map(a => a.color);
-  if (!color || color === '#000000') color = pickUniqueColor(usedColors);
-
-  const id = 'al_' + Date.now() + '_' + Math.random().toString(36).substr(2, 6);
-  workingAlliances.push({ id, tag, name, color, rank: workingAlliances.length + 1 });
-  saveWorkingToSession();
-  document.getElementById('modal-alliance').classList.add('hidden');
-  renderAll();
-  toast('Союз добавлен', 'success');
-}
-
-function editAlliance(id) {
-  const a = workingAlliances.find(x => x.id === id);
-  if (!a) return;
-  editingAllianceId = id;
-  document.getElementById('edit-al-tag').value = a.tag || '';
-  document.getElementById('edit-al-name').value = a.name || '';
-  document.getElementById('edit-al-color').value = a.color || '#3b82f6';
-  document.getElementById('modal-edit-alliance').classList.remove('hidden');
-}
-
-function saveEditAlliance() {
-  const a = workingAlliances.find(x => x.id === editingAllianceId);
-  if (!a) return;
-
-  const tag = document.getElementById('edit-al-tag').value.trim().toUpperCase();
-  const name = document.getElementById('edit-al-name').value.trim();
-  const color = document.getElementById('edit-al-color').value;
-
-  if (!/^[A-ZА-ЯЁ0-9]{3}$/.test(tag)) return toast('Тег — ровно 3 символа', 'error');
-  if (workingAlliances.some(x => x.id !== editingAllianceId && x.tag === tag)) {
-    return toast('Тег уже используется', 'error');
-  }
-
-  a.tag = tag;
-  a.name = name;
-  a.color = color;
-  saveWorkingToSession();
-  document.getElementById('modal-edit-alliance').classList.add('hidden');
-  renderAll();
-  toast('Союз обновлён', 'success');
-  editingAllianceId = null;
-}
-
-async function deleteAlliance(id) {
-  if (!await customConfirm('Удалить союз?')) return;
-  workingAlliances = workingAlliances.filter(a => a.id !== id);
-  workingAlliances.forEach((a, i) => a.rank = i + 1);
-  Object.keys(workingAssignments).forEach(k => { if (workingAssignments[k] === id) delete workingAssignments[k]; });
-  if (selectedAllianceId === id) selectedAllianceId = null;
-  saveWorkingToSession(); renderAll();
 }
 
 async function doSaveLayout() {
   const name = document.getElementById('save-name').value.trim() || nowString();
   const description = document.getElementById('save-desc').value.trim();
-  const data = {
-    name, description,
-    authorId: session.keyId, authorName: session.name,
-    date: serverTimestamp(),
-    status: 'draft',
-    data: { alliances: workingAlliances, assignments: workingAssignments }
-  };
   try {
+    const data = layoutPayload(name, description, 'draft');
     await updateLayoutOrCreate(data, data);
     saveWorkingToSession();
-    document.getElementById('modal-save').classList.add('hidden');
+    closeModal('modal-save');
     toast('Сохранено', 'success');
   } catch (e) { console.error(e); toast('Ошибка сохранения: ' + e.message, 'error'); }
 }
@@ -963,17 +973,11 @@ async function doSaveLayout() {
 async function doSubmitForApproval() {
   const name = document.getElementById('submit-name').value.trim() || nowString();
   const description = document.getElementById('submit-desc').value.trim();
-  const data = {
-    name, description,
-    authorId: session.keyId, authorName: session.name,
-    date: serverTimestamp(),
-    status: 'pending',
-    data: { alliances: workingAlliances, assignments: workingAssignments }
-  };
   try {
+    const data = layoutPayload(name, description, 'pending');
     await updateLayoutOrCreate(data, data);
     saveWorkingToSession();
-    document.getElementById('modal-submit').classList.add('hidden');
+    closeModal('modal-submit');
     toast('Отправлено', 'success');
   } catch (e) { console.error(e); toast('Ошибка: ' + e.message, 'error'); }
 }
@@ -982,7 +986,9 @@ async function doApprove() {
   try {
     const oldTt = await getDocs(collection(db, 'territories'));
     for (const d of oldTt.docs) await deleteDoc(doc(db, 'territories', d.id));
-    for (const [tid, aid] of Object.entries(workingAssignments)) await setDoc(doc(db, 'territories', tid), { allianceId: aid });
+    for (const [tid, aid] of Object.entries(workingAssignments)) {
+      await setDoc(doc(db, 'territories', tid), { allianceId: aid });
+    }
 
     const oldAl = await getDocs(collection(db, 'alliances'));
     for (const d of oldAl.docs) await deleteDoc(doc(db, 'alliances', d.id));
@@ -990,48 +996,45 @@ async function doApprove() {
       const a = workingAlliances[i];
       await setDoc(doc(db, 'alliances', a.id), { tag: a.tag, name: a.name || '', color: a.color, rank: i + 1 });
     }
+
     await updateLayoutOrCreate(
       { status: 'approved', approvedAt: serverTimestamp() },
-      {
-        name: nowString(), description: '',
-        authorId: session.keyId, authorName: session.name,
-        date: serverTimestamp(),
-        status: 'approved',
-        data: { alliances: workingAlliances, assignments: workingAssignments }
-      }
+      layoutPayload(nowString(), '', 'approved'),
     );
     await setMeta({ approvedLayoutId: savedLayoutId });
-    sessionStorage.removeItem('ts_working_' + session.keyId);
+    sessionStorage.removeItem(sessionKey());
     toast('Утверждено!', 'success');
-    setTimeout(() => window.location.href = 'index.html', 1000);
+    setTimeout(() => { window.location.href = 'index.html'; }, 1000);
   } catch (e) { toast('Ошибка утверждения: ' + e.message, 'error'); }
 }
 
 async function showLayoutsModal() {
-  const modal = document.getElementById('modal-layouts');
   const list = document.getElementById('layouts-list');
+  openModal('modal-layouts');
   list.innerHTML = '<p class="text-center py-4 text-gray-500">Загрузка...</p>';
-  modal.classList.remove('hidden');
   try {
     const snap = await getDocs(collection(db, 'layouts'));
-    const all = []; snap.forEach(d => all.push({ id: d.id, ...d.data() }));
-    const layouts = all.filter(l => l.authorId === session.keyId || (session.isMainManager && l.status === 'pending'));
+    const all = []; snap.forEach((d) => all.push({ id: d.id, ...d.data() }));
+    const layouts = all.filter((l) => l.authorId === session.keyId || (session.isMainManager && l.status === 'pending'));
     layouts.sort((a, b) => (b.date?.toDate?.() || 0) - (a.date?.toDate?.() || 0));
-    if (!layouts.length) { list.innerHTML = '<p class="text-center py-4 text-gray-500">Нет сохранённых раскладок</p>'; return; }
 
-    const stLabels = { draft: { t: 'Черновик', c: 'bg-gray-500' }, pending: { t: 'На рассмотрении', c: 'bg-yellow-500' }, rejected: { t: 'Отклонено', c: 'bg-red-600' }, approved: { t: 'Утверждено', c: 'bg-green-600' } };
-    list.innerHTML = layouts.map(l => {
-      const st = stLabels[l.status] || stLabels.draft;
+    if (!layouts.length) {
+      list.innerHTML = '<p class="text-center py-4 text-gray-500">Нет сохранённых раскладок</p>';
+      return;
+    }
+
+    list.innerHTML = layouts.map((l) => {
+      const st = LAYOUT_STATUS[l.status] || LAYOUT_STATUS.draft;
       const isOwn = l.authorId === session.keyId;
       const canApprove = session.isMainManager && l.status === 'pending' && !isOwn;
       return `
         <div class="border dark:border-gray-700 rounded p-3 mb-2 bg-white dark:bg-gray-800">
           <div class="flex justify-between items-start mb-1">
-            <div><span class="font-semibold">${l.name}</span><span class="text-xs ${st.c} text-white px-1.5 py-0.5 rounded ml-2">${st.t}</span></div>
+            <div><span class="font-semibold">${escapeHtml(l.name)}</span><span class="text-xs ${st.className} text-white px-1.5 py-0.5 rounded ml-2">${st.label}</span></div>
             ${isOwn ? `<button class="del-layout text-red-500" data-id="${l.id}"><i class="fas fa-trash"></i></button>` : ''}
           </div>
-          <div class="text-xs text-gray-500 mb-2">${l.authorName} · ${formatDate(l.date)}</div>
-          ${l.description ? `<p class="text-sm mb-2">${l.description}</p>` : ''}
+          <div class="text-xs text-gray-500 mb-2">${escapeHtml(l.authorName)} · ${formatDate(l.date)}</div>
+          ${l.description ? `<p class="text-sm mb-2">${escapeHtml(l.description)}</p>` : ''}
           <div class="flex flex-wrap gap-2">
             <button class="load-layout bg-blue-600 text-white text-sm px-3 py-1 rounded" data-id="${l.id}" data-merge="1">Загрузить (сохранить)</button>
             <button class="load-layout bg-orange-600 text-white text-sm px-3 py-1 rounded" data-id="${l.id}" data-merge="0">Загрузить (заменить)</button>
@@ -1040,11 +1043,11 @@ async function showLayoutsModal() {
         </div>`;
     }).join('');
 
-    list.querySelectorAll('.load-layout').forEach(b => b.addEventListener('click', () => loadLayout(b.dataset.id, b.dataset.merge === '1')));
-    list.querySelectorAll('.del-layout').forEach(b => b.addEventListener('click', () => delLayout(b.dataset.id)));
-    list.querySelectorAll('.approve-layout').forEach(b => b.addEventListener('click', () => approveLayout(b.dataset.id)));
-    list.querySelectorAll('.reject-layout').forEach(b => b.addEventListener('click', () => rejectLayout(b.dataset.id)));
-  } catch (e) { list.innerHTML = `<p class="text-red-500">Ошибка: ${e.message}</p>`; }
+    list.querySelectorAll('.load-layout').forEach((b) => b.addEventListener('click', () => loadLayout(b.dataset.id, b.dataset.merge === '1')));
+    list.querySelectorAll('.del-layout').forEach((b) => b.addEventListener('click', () => delLayout(b.dataset.id)));
+    list.querySelectorAll('.approve-layout').forEach((b) => b.addEventListener('click', () => approveLayout(b.dataset.id)));
+    list.querySelectorAll('.reject-layout').forEach((b) => b.addEventListener('click', () => rejectLayout(b.dataset.id)));
+  } catch (e) { list.innerHTML = `<p class="text-red-500">Ошибка: ${escapeHtml(e.message)}</p>`; }
 }
 
 async function loadLayout(id, merge) {
@@ -1052,10 +1055,12 @@ async function loadLayout(id, merge) {
     const snap = await getDoc(doc(db, 'layouts', id));
     if (!snap.exists()) return toast('Не найдено', 'error');
     const l = snap.data();
-    if (merge) { workingAlliances = l.data.alliances; workingAssignments = { ...workingAssignments, ...l.data.assignments }; }
-    else { workingAlliances = l.data.alliances; workingAssignments = { ...l.data.assignments }; }
-    savedLayoutId = id; saveWorkingToSession(); renderAll();
-    document.getElementById('modal-layouts').classList.add('hidden');
+    workingAlliances = l.data.alliances;
+    workingAssignments = merge ? { ...workingAssignments, ...l.data.assignments } : { ...l.data.assignments };
+    savedLayoutId = id;
+    saveWorkingToSession();
+    renderAll();
+    closeModal('modal-layouts');
     toast('Загружено', 'success');
   } catch (e) { toast('Ошибка загрузки: ' + e.message, 'error'); }
 }
@@ -1084,11 +1089,9 @@ async function approveLayout(id) {
 
 async function rejectLayout(id) {
   if (!await customConfirm('Отклонить?')) return;
-  try { 
-    await updateDoc(doc(db, 'layouts', id), { status: 'rejected' }); 
-    await showLayoutsModal(); 
-    toast('Отклонено', 'success'); 
-  } catch (e) { 
-    toast('Ошибка: ' + e.message, 'error'); 
-  }
+  try {
+    await updateDoc(doc(db, 'layouts', id), { status: 'rejected' });
+    await showLayoutsModal();
+    toast('Отклонено', 'success');
+  } catch (e) { toast('Ошибка: ' + e.message, 'error'); }
 }

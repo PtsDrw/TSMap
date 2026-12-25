@@ -2,9 +2,11 @@ import { db } from './firebase-config.js';
 import { collection, getDocs } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
 import { initTheme, toast } from './utils.js';
 import {
-  initMap, setupLabelsToggle, setHideUnassignedLabels, exportMapPNG,
-  getTerritoryAssignments, computeAllianceStats
+  initMap, setupLabelsToggle, exportMapPNG, getTerritoryAssignments,
+  computeAllianceStats, computeAllianceIncomes, computeAllianceBonuses,
+  flashAllianceTerritories, scrollToMap, focusAllianceTerritories,
 } from './map-core.js';
+import { renderAlliancesRanking } from './common-ui.js';
 import { loginWithKey, loginAdmin, validateSession } from './auth.js';
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -17,7 +19,6 @@ async function initMapAndData() {
   const map = await initMap({ containerId: 'map-container', interactive: false });
   if (!map) return;
 
-  setHideUnassignedLabels(true);
   setupLabelsToggle('btn-toggle-labels');
 
   await renderAlliancesList();
@@ -44,34 +45,22 @@ async function renderAlliancesList() {
   snap.forEach(d => alliances.push({ id: d.id, ...d.data() }));
   alliances.sort((a, b) => (a.rank ?? 999) - (b.rank ?? 999));
 
-  if (!alliances.length) {
-    list.innerHTML = '<p class="text-center text-gray-500 dark:text-gray-400 py-4">Пока нет добавленных союзов</p>';
-    return;
-  }
+  const assignments = getTerritoryAssignments();
 
-  const stats = computeAllianceStats(getTerritoryAssignments());
-
-  list.innerHTML = alliances.map((a, i) => {
-    const s = stats[a.id] || { bastions: 0, general: 0, trade: 0, total: 0 };
-    return `
-      <div class="flex items-center p-3 bg-white dark:bg-gray-800 rounded shadow">
-        <span class="w-4 h-4 rounded-full mr-3 flex-shrink-0" style="background-color: ${a.color}"></span>
-        <div class="flex-1 min-w-0">
-          <div class="flex items-baseline flex-wrap gap-x-2">
-            <span class="font-bold">${i + 1}.</span>
-            <span class="font-mono font-semibold">${a.tag}</span>
-            ${a.name ? `<span class="text-sm text-gray-500 dark:text-gray-400">${a.name}</span>` : ''}
-          </div>
-          <div class="text-xs text-gray-500 dark:text-gray-400 mt-1 flex flex-wrap gap-x-3 gap-y-0.5">
-            <span><b class="text-gray-700 dark:text-gray-200">${s.total}</b> всего</span>
-            <span>Б: <b class="text-gray-700 dark:text-gray-200">${s.bastions}</b></span>
-            <span>Г: <b class="text-gray-700 dark:text-gray-200">${s.general}</b></span>
-            <span>Т: <b class="text-gray-700 dark:text-gray-200">${s.trade}</b></span>
-          </div>
-        </div>
-      </div>
-    `;
-  }).join('');
+  renderAlliancesRanking(list, alliances, {
+    stats: computeAllianceStats(assignments),
+    incomes: computeAllianceIncomes(assignments),
+    bonuses: computeAllianceBonuses(assignments),
+    layout: 'row',
+    actions: false,
+    showOnMap: 'flash',
+    onShowOnMap: (id) => {
+      const count = flashAllianceTerritories(id, 5000);
+      scrollToMap('map-container');
+      if (count) focusAllianceTerritories(id);
+      else toast('У этого союза нет территорий', 'error');
+    },
+  });
 }
 
 function initAuthModal() {

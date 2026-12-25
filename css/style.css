@@ -1,4 +1,5 @@
-#game-map {
+#game-map,
+.map-svg {
   display: block;
   width: 100%;
   height: 100%;
@@ -9,7 +10,9 @@
   touch-action: none;
 }
 #game-map,
-#game-map * {
+#game-map *,
+.map-svg,
+.map-svg * {
   touch-action: none;
   -webkit-user-select: none;
   user-select: none;
@@ -23,14 +26,220 @@
 .territory:hover { fill-opacity: 0.85; }
 .territory.selected { stroke: #ff0000; stroke-width: 2.5px; }
 
-/* ⭐ Торговые посты — заметная оранжевая обводка */
-.territory.type-T:not(.selected) {
+/* ⭐ Торговые посты — заметная оранжевая обводка.
+   .type-T — старая карта (класс в SVG), .icon-trade — карты, загруженные админом. */
+.territory.type-T:not(.selected),
+.territory.icon-trade:not(.selected) {
   stroke: #f59e0b;
   stroke-width: 2.5px;
 }
-.dark .territory.type-T:not(.selected) {
+.dark .territory.type-T:not(.selected),
+.dark .territory.icon-trade:not(.selected) {
   stroke: #fbbf24;
 }
+
+/* ⭐ Мигающая обводка территорий союза (кнопка в списке союзов у гостя)
+   Фазы переключает JS (flashAllianceTerritories): CSS-анимация stroke-width
+   не работает на части мобильных браузеров (Safari/iOS + filter на SVG),
+   а при системной настройке «уменьшить движение» вообще отключается. */
+/* Второй селектор в группе перекрывает оранжевую обводку торговых постов
+   (.territory.type-T:not(.selected) — специфичность выше). */
+.territory.flash,
+.territory.type-T.flash,
+.territory.icon-trade.flash {
+  stroke: #dc2626;
+  stroke-width: 3px;
+  /* drop-shadow даёт обводке читаемость на любом цвете территории */
+  filter: drop-shadow(0 0 2px rgba(255, 255, 255, 0.9));
+}
+.territory.flash.flash-on,
+.territory.type-T.flash.flash-on,
+.territory.icon-trade.flash.flash-on {
+  stroke: #111827;
+  stroke-width: 6px;
+}
+.dark .territory.flash,
+.dark .territory.type-T.flash,
+.dark .territory.icon-trade.flash {
+  stroke: #fbbf24;
+  filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.8));
+}
+.dark .territory.flash.flash-on,
+.dark .territory.type-T.flash.flash-on,
+.dark .territory.icon-trade.flash.flash-on {
+  stroke: #ef4444;
+}
+
+/* ⭐ Список союзов на странице гостя: на широких экранах — несколько колонок,
+   иначе строка растягивается и между текстом и кнопкой карты пустота. */
+#alliances-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+@media (min-width: 640px) {
+  #alliances-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (min-width: 1024px) {
+  #alliances-list { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+/* В сетке строка становится отдельной карточкой, а не линией списка. */
+#alliances-list .alliance-row {
+  border: 1px solid #e5e7eb;
+  border-bottom-width: 1px;
+  border-radius: 8px;
+  padding: 6px 8px;
+  background: #fff;
+}
+.dark #alliances-list .alliance-row {
+  border-color: #374151;
+  background: #1f2937;
+}
+/* Крупнее текст строки: название союза, статистика и доход ресурсов */
+#alliances-list .alliance-row { font-size: 13px; }
+#alliances-list .alliance-dot {
+  width: 14px;
+  height: 14px;
+}
+#alliances-list .alliance-rank { font-size: 12px; }
+#alliances-list .alliance-tag { font-size: 15px; }
+#alliances-list .alliance-name { font-size: 13px; }
+#alliances-list .alliance-stats { font-size: 11.5px; }
+#alliances-list .alliance-income { font-size: 11.5px; }
+#alliances-list .alliance-income img {
+  width: 14px;
+  height: 14px;
+}
+
+/* ⭐ Кнопка «показать территории союза на карте» (список союзов) */
+.map-jump-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  border: 1px solid #bae6fd;
+  background: #f0f9ff;
+  color: #0284c7;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: background 0.15s, border-color 0.15s, color 0.15s, transform 0.1s;
+}
+.map-jump-btn:hover {
+  background: #e0f2fe;
+  border-color: #7dd3fc;
+  color: #0369a1;
+}
+.map-jump-btn:active { transform: scale(0.94); }
+.map-jump-btn:focus-visible {
+  outline: 2px solid #0ea5e9;
+  outline-offset: 1px;
+}
+.dark .map-jump-btn {
+  background: rgba(14, 165, 233, 0.16);
+  border-color: #0369a1;
+  color: #7dd3fc;
+}
+.dark .map-jump-btn:hover {
+  background: rgba(14, 165, 233, 0.28);
+  border-color: #0284c7;
+  color: #bae6fd;
+}
+/* На тач-устройствах цель должна быть не меньше ~40px */
+@media (pointer: coarse) {
+  .map-jump-btn { width: 42px; height: 42px; font-size: 17px; }
+}
+
+/* ⭐ Нижняя панель «Размещение надписей» на телефоне (полноэкранный режим) */
+.fs-labels-sheet {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 35;
+  max-height: 62%;
+  overflow-y: auto;
+  padding: 10px 12px calc(12px + env(safe-area-inset-bottom, 0px));
+  background: rgba(255, 255, 255, 0.97);
+  border-top: 1px solid #e5e7eb;
+  border-radius: 12px 12px 0 0;
+  box-shadow: 0 -6px 20px rgba(0, 0, 0, 0.18);
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+}
+.dark .fs-labels-sheet {
+  background: rgba(31, 41, 55, 0.98);
+  border-top-color: #374151;
+}
+/* Внутри нижней панели блок надписей не нуждается в верхней границе */
+.fs-labels-sheet #fs-labels-section { border-top: 0; padding-top: 0; }
+
+/* ⭐ Тачпад для перемещения подписи (телефон) */
+.fs-touchpad {
+  position: relative;
+  width: 100%;
+  height: 96px;
+  border-radius: 10px;
+  border: 1.5px dashed #a78bfa;
+  background: repeating-linear-gradient(
+    45deg,
+    rgba(167, 139, 250, 0.08) 0 10px,
+    rgba(167, 139, 250, 0.16) 10px 20px
+  );
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.fs-touchpad.is-active {
+  border-style: solid;
+  border-color: #7c3aed;
+  background: rgba(124, 58, 237, 0.14);
+}
+.fs-touchpad-icon {
+  font-size: 20px;
+  color: #8b5cf6;
+  opacity: 0.55;
+  pointer-events: none;
+}
+.fs-touchpad-hint {
+  position: absolute;
+  left: 8px;
+  bottom: 6px;
+  font-size: 10px;
+  font-weight: 600;
+  color: #6d28d9;
+  background: rgba(255, 255, 255, 0.85);
+  padding: 1px 6px;
+  border-radius: 6px;
+  pointer-events: none;
+  max-width: calc(100% - 16px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fs-touchpad.is-empty { opacity: 0.65; }
+.dark .fs-touchpad-hint {
+  color: #ddd6fe;
+  background: rgba(31, 41, 55, 0.85);
+}
+.dark .fs-touchpad {
+  border-color: #8b5cf6;
+  background: repeating-linear-gradient(
+    45deg,
+    rgba(139, 92, 246, 0.1) 0 10px,
+    rgba(139, 92, 246, 0.2) 10px 20px
+  );
+}
+.dark .fs-touchpad-icon { color: #c4b5fd; }
 
 .arcadia { pointer-events: none; fill: #f4f4f4; cursor: default; }
 
@@ -99,27 +308,68 @@
   border-color: #2563eb;
 }
 
-/* ═══ Подсказка «Торговые посты» (левый нижний угол) ═══ */
+/* ═══ Легенда «Обозначения» (левый нижний угол) ═══ */
 .map-trade-legend {
   position: absolute;
   bottom: 8px;
   left: 8px;
   z-index: 15;
   display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 8px 4px 6px;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
   background: rgba(255, 255, 255, 0.92);
   border: 1px solid #cbd5e1;
   border-radius: 6px;
   font-size: 11px;
   color: #334155;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
-  pointer-events: none;
   user-select: none;
   font-weight: 500;
-  line-height: 1;
+  line-height: 1.2;
+  overflow: hidden;
 }
+.map-trade-legend-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 8px;
+  background: transparent;
+  border: 0;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+  white-space: nowrap;
+}
+.map-trade-legend-toggle:hover { background: rgba(148, 163, 184, 0.18); }
+.map-trade-legend-chevron {
+  font-size: 9px;
+  opacity: 0.7;
+  transition: transform 0.18s ease;
+  transform: rotate(180deg); /* развёрнуто → «вниз» */
+}
+.map-trade-legend.is-collapsed .map-trade-legend-chevron {
+  transform: rotate(0deg);   /* свёрнуто → «вверх» */
+}
+.map-trade-legend-body {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 0 8px 6px 8px;
+}
+.map-trade-legend.is-collapsed .map-trade-legend-body { display: none; }
+.map-trade-legend-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  text-align: left;
+  white-space: nowrap;
+}
+.map-trade-legend-row svg { flex-shrink: 0; }
 .map-trade-legend-swatch {
   width: 12px;
   height: 12px;
@@ -134,6 +384,7 @@
   border-color: #475569;
   color: #e5e7eb;
 }
+.dark .map-trade-legend-toggle:hover { background: rgba(148, 163, 184, 0.22); }
 .dark .map-trade-legend-swatch {
   background: #334155;
   border-color: #fbbf24;

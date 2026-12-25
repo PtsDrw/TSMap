@@ -1,72 +1,299 @@
 import { db } from './firebase-config.js';
 import { doc, getDoc, setDoc, collection, getDocs } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
+import { toast, resourceImgHtml } from './utils.js';
+import {
+  FALLBACK_VIEWBOX, LABELS_STATE_KEY, UNASSIGNED_ICONS_KEY, LEGEND_COLLAPSED_KEY,
+  LEGEND_MOBILE_QUERY,
+  TRADE_STROKE_WIDTH, SVG_NS, TERRITORY_TYPES, LEVEL_BY_TYPE,
+  ICON_SIZE, ICON_HALF, ICON_GAP, ICON_COLORS, ICON_TEXT_COLORS,
+  LEGEND_ICON_POINTS, LABEL_OVERFLOW_STROKE, LABEL_TEMPLATE_STROKE,
+  DEFAULT_RESOURCE_NAMES, EXPORT_THEMES,
+  ARCADIA_ID, TEMPLATE_TAG,
+  MAX_TERRITORY_LEVELS, LEGACY_CATEGORY_BY_LETTER,
+} from './constants.js';
+import {
+  getMap, getActiveMapId, defaultCategories, sanitizeCategories,
+  sanitizeTerritoryMeta, BONUS_TYPES,
+} from './maps-store.js';
+
+// Проброс типов бонусов для UI (common-ui.js)
+export { BONUS_TYPES };
 
 let panZoom = null;
 let svgRoot = null;
 let originalSvgText = '';
 let originalSvgViewBox = null;
+
+// ═══ Активный вариант карты ═══
+// null — работает старая встроенная карта (assets/map.svg), где тип и уровень
+// территории зашиты в id. Иначе — карта из Firestore (коллекция «maps»).
+let activeMap = null;
+let categoryList = defaultCategories();
+let territoryMeta = {};
 let labelSettings = {};
 let allianceMap = {};
 let territoryAssignments = {};
-let onTerritoryClick = null;
 let selectedTerritories = new Set();
-let hideUnassignedLabels = false;
 let showUnassignedIcons = false;
-let showHiddenLabels = false; 
+let showHiddenLabels = false;
+let resourceNames = { ...DEFAULT_RESOURCE_NAMES };
 
-const FALLBACK_VIEWBOX = [-10, -10, 550, 542];
-const LABELS_STATE_KEY = 'ts_labels_visible';
-const UNASSIGNED_ICONS_KEY = 'ts_unassigned_icons';
-const TRADE_STROKE_LIGHT = '#f59e0b';
-const TRADE_STROKE_DARK = '#fbbf24';
-const TRADE_STROKE_WIDTH = '2.5';
-const SVG_NS = 'http://www.w3.org/2000/svg';
+let isDragMode = false;
+let isDragging = false;
+let dragTargetId = null;
+let dragStartSettings = null;
+let dragStartPoint = null;
+// Таймер мигающей обводки территорий союза (страница гостя)
+let flashTimer = null;
+// Мигание рисуем вручную: CSS-анимация stroke-width не перерисовывается
+// на части мобильных браузеров (iOS/Safari) и отключается системной
+// настройкой «уменьшить движение», из-за чего подсветка выглядела статичной.
+let flashBlinkTimer = null;
+let flashBlinkOn = false;
+// Исходные позиции подсвеченных территорий — для восстановления порядка
+let flashOrder = [];
+// Номер текущей анимации фокуса: новый вызов отменяет предыдущий
+let focusGeneration = 0;
 
-const TERRITORY_TYPES = {
-  D: { label: 'Деревни', subs: false },
-  Z: { label: 'Заводы', subs: false },
-  G: { label: 'Городки', subs: false },
-  M: { label: 'Мегаполисы', subs: false },
-  C: { label: 'Центры исследований', subs: false },
-  V: { label: 'Военные комплексы', subs: false },
-  B: { label: 'Бастионы', subs: true, levels: [1,2,3,4,5,6] },
-  T: { label: 'Торговые посты', subs: true, levels: [1,2,3,4,5] }
-};
+// Перекраска состояния pan/zoom после смены режима (заполняется в addMapControls)
+let refreshPanState = null;
+// Внешнее управление режимом редактирования в полноэкранном режиме
+let applyEditModeExternal = null;
 
-const LEVEL_BY_TYPE = { D: 1, Z: 2, G: 3, M: 4, C: 5, V: 6 };
+/**
+ * Включает/выключает режим редактирования карты извне (переключатель в FS-панели).
+ * Нужен мобильным устройствам: там редактирование по умолчанию выключено,
+ * и без явного переключателя инструменты остаются неактивными.
+ */
+export function setMapEditMode(val) {
+  applyEditModeExternal?.(!!val);
+}
 
-const ICON_SIZE = 10;
-const ICON_HALF = ICON_SIZE / 2;
-const ICON_GAP = 2;
+/** Текущее состояние режима редактирования (для перерисовки переключателя). */
+export function isMapEditMode() {
+  return !!svgRoot?.parentElement?._getEditMode?.();
+}
 
-function createIconShape(kind) {
-  let fill, stroke, points;
-  if (kind === 'bastion') {
-    fill = '#7c3aed'; stroke = '#1e1b4b';
-    points = `${ICON_HALF},0 ${ICON_SIZE},0 ${ICON_SIZE},${ICON_HALF + 3} ${ICON_HALF},${ICON_SIZE} 0,${ICON_HALF + 3} 0,0`;
-  } else if (kind === 'trade') {
-    fill = '#f59e0b'; stroke = '#7c2d12';
-    points = `${ICON_HALF},0 ${ICON_SIZE},${ICON_HALF} ${ICON_HALF},${ICON_SIZE} 0,${ICON_HALF}`;
-  } else {
-    fill = '#3b82f6'; stroke = '#1e3a8a';
-    points = `0,${ICON_HALF - 1} ${ICON_HALF},0 ${ICON_SIZE},${ICON_HALF - 1} ${ICON_SIZE},${ICON_SIZE} 0,${ICON_SIZE}`;
+/** Тач-устройство (телефон/планшет) — там жесты идут через touch-события. */
+export function isTouchDevice() {
+  return 'ontouchstart' in window || navigator.maxTouchPoints > 0;
+}
+
+/** Карта открыта на весь экран (нативный fullscreen или CSS-fallback). */
+export function isMapFullscreen() {
+  const c = svgRoot?.parentElement;
+  if (!c) return false;
+  return c.classList.contains('is-fullscreen') || c.classList.contains('fullscreen-fallback');
+}
+
+/**
+ * Сообщает подписчикам о смене полноэкранного режима. Нужен потому, что при
+ * CSS-fallback (iPhone, где у div нет requestFullscreen) браузер не присылает
+ * fullscreenchange, и панели не узнали бы о переключении.
+ */
+function notifyFullscreenLayout() {
+  window.dispatchEvent(new Event('map-fullscreenchange'));
+}
+
+/**
+ * Принудительно задаёт видимость «скрытого текста» (подписи, не влезающие
+ * в территорию). Возвращает актуальное состояние.
+ */
+export function setHiddenLabelsVisible(val) {
+  const next = !!val;
+  if (showHiddenLabels === next) return next;
+  showHiddenLabels = next;
+  buildLabelsLayer();
+  return next;
+}
+// Режим размещения надписей: тап по территории должен её выделять даже при
+// выключенном общем редактировании карты (актуально для полноэкранной панели).
+// Включается вместе с режимом надписей в setLabelEditMode().
+let labelPickMode = false;
+
+/**
+ * На телефоне в полноэкранном режиме подпись двигают тачпадом в нижней панели,
+ * поэтому перетаскивание пальцем по карте отключается, а тап — выделяет.
+ */
+function touchLabelPicking() {
+  return labelPickMode && isTouchDevice() && isMapFullscreen();
+}
+
+/**
+ * Сдвигает подписи территорий на delta в экранных пикселях.
+ * Нужен тачпаду в нижней панели: палец двигается по площадке, а подписи
+ * смещаются относительно текущих значений — сам текст пальцем не закрыт.
+ * @param {string|string[]} ids одна территория или список
+ * @returns {number} сколько подписей сдвинуто
+ */
+export function nudgeLabelByScreen(ids, dxPx, dyPx) {
+  if (!svgRoot) return 0;
+  const list = Array.isArray(ids) ? ids : [ids];
+  const ctm = svgRoot.getScreenCTM();
+  const sx = ctm && ctm.a ? Math.abs(ctm.a) : 1;
+  const sy = ctm && ctm.d ? Math.abs(ctm.d) : 1;
+  let count = 0;
+  list.forEach((id) => {
+    if (!id || !svgRoot.getElementById(id)) return;
+    if (!labelSettings[id]) labelSettings[id] = {};
+    const cfg = labelSettings[id];
+    cfg.dx = (cfg.dx || 0) + dxPx / sx;
+    cfg.dy = (cfg.dy || 0) + dyPx / sy;
+    count++;
+  });
+  if (count) buildLabelsLayer();
+  return count;
+}
+
+/** Сохраняет настройки подписей территорий (после жеста тачпада). */
+export async function commitLabelSettings(ids) {
+  const list = (Array.isArray(ids) ? ids : [ids]).filter((id) => id && labelSettings[id]);
+  if (!list.length) return;
+  const payload = {};
+  list.forEach((id) => { payload[id] = labelSettings[id]; });
+  await saveLabelSettings(payload);
+  if (typeof window.updateSlidersFromSelection === 'function') window.updateSlidersFromSelection();
+}
+
+/** Прерывает перетаскивание подписи, не сохраняя результат. */
+function cancelLabelDrag() {
+  isDragging = false;
+  dragTargetId = null;
+  dragStartSettings = null;
+  dragStartPoint = null;
+}
+
+/**
+ * Включает/выключает режим перетаскивания подписей.
+ * Пока режим включён, панорамирование карты отключено — иначе при движении
+ * подписи вместе с ней уезжает и карта.
+ */
+export function setDragMode(val) {
+  isDragMode = !!val;
+  if (!isDragMode) cancelLabelDrag();
+  refreshPanState?.();
+}
+
+// Режим редактирования надписей живёт в модулях страниц; здесь только перерисовка.
+// Заодно включаем «режим выбора»: пока размещаются подписи, тап по территории
+// должен её выделять, даже если общее редактирование карты выключено.
+export function setLabelEditMode(val = true) {
+  labelPickMode = !!val;
+  buildLabelsLayer();
+}
+
+export async function loadResourceNames() {
+  try {
+    const snap = await getDoc(doc(db, 'meta', 'resources'));
+    if (snap.exists()) {
+      const data = snap.data();
+      resourceNames.city = data.city || 'Медь';
+      resourceNames.bastion = data.bastion || 'Кварц';
+    }
+  } catch (e) { console.warn('Error loading resources:', e); }
+  return { ...resourceNames };
+}
+
+export async function saveResourceNames({ city, bastion }) {
+  resourceNames.city = city || 'Медь';
+  resourceNames.bastion = bastion || 'Кварц';
+  await setDoc(doc(db, 'meta', 'resources'), resourceNames, { merge: true });
+}
+
+export function getResourceNames() { return { ...resourceNames }; }
+
+/**
+ * Добыча категории на своём уровне: берётся из таблицы, которую задал админ
+ * (category.income[уровень]). Категории без добычи (торговые посты) — 0.
+ */
+export function getTerritoryIncome(id) {
+  const cat = getCategory(getTerritoryCategory(id));
+  if (!cat || cat.noIncome) return 0;
+  const lvl = getTerritoryLevel(id);
+  return cat.income?.[lvl] || 0;
+}
+
+/**
+ * Бонус территории на её уровне: { id, name, value } или null, если бонуса нет.
+ * У каждого уровня свой вид бонуса (category.bonusType[уровень]) и свой %
+ * (category.bonus[уровень]).
+ */
+export function getTerritoryBonus(id) {
+  const cat = getCategory(getTerritoryCategory(id));
+  if (!cat) return null;
+  const lvl = getTerritoryLevel(id);
+  const typeId = cat.bonusType?.[lvl] || '';
+  const value = cat.bonus?.[lvl] || 0;
+  if (!typeId || !(value > 0)) return null;
+  const type = BONUS_TYPES.find((b) => b.id === typeId);
+  if (!type) return null;
+  return { id: type.id, name: type.name, value };
+}
+
+/**
+ * Название территории её уровня: levelNames[уровень] из настроек категории,
+ * иначе имя категории. У старых карт levelNames нет — возвращается имя категории.
+ */
+export function getTerritoryLevelName(id) {
+  const cat = getCategory(getTerritoryCategory(id));
+  if (!cat) return null;
+  const lvl = getTerritoryLevel(id);
+  return cat.levelNames?.[lvl] || cat.name;
+}
+
+/** Доход союза по категориям: { [aid]: { [categoryId]: amount } }. */
+export function computeAllianceIncomes(assignments) {
+  const incomes = {};
+  for (const [tid, aid] of Object.entries(assignments || {})) {
+    if (!aid) continue;
+    const catId = getTerritoryCategory(tid);
+    if (!catId) continue;
+    const amount = getTerritoryIncome(tid);
+    if (!incomes[aid]) incomes[aid] = {};
+    incomes[aid][catId] = (incomes[aid][catId] || 0) + amount;
   }
-  const shape = document.createElementNS(SVG_NS, 'polygon');
+  return incomes;
+}
+
+/**
+ * Суммарные бонусы (%) союза по его территориям:
+ * { [aid]: { [bonusTypeId]: сумма% } }.
+ */
+export function computeAllianceBonuses(assignments) {
+  const bonuses = {};
+  for (const [tid, aid] of Object.entries(assignments || {})) {
+    if (!aid) continue;
+    const info = getTerritoryBonus(tid);
+    if (!info) continue;
+    if (!bonuses[aid]) bonuses[aid] = {};
+    bonuses[aid][info.id] = (bonuses[aid][info.id] || 0) + info.value;
+  }
+  return bonuses;
+}
+
+function createIconShape(kind, ns = SVG_NS) {
+  const c = ICON_COLORS[kind] || ICON_COLORS.city;
+  const points = kind === 'bastion'
+    ? `${ICON_HALF},0 ${ICON_SIZE},0 ${ICON_SIZE},${ICON_HALF + 3} ${ICON_HALF},${ICON_SIZE} 0,${ICON_HALF + 3} 0,0`
+    : kind === 'trade'
+      ? `${ICON_HALF},0 ${ICON_SIZE},${ICON_HALF} ${ICON_HALF},${ICON_SIZE} 0,${ICON_HALF}`
+      : `0,${ICON_HALF - 1} ${ICON_HALF},0 ${ICON_SIZE},${ICON_HALF - 1} ${ICON_SIZE},${ICON_SIZE} 0,${ICON_SIZE}`;
+
+  const shape = document.createElementNS(ns, 'polygon');
   shape.setAttribute('points', points);
-  shape.setAttribute('fill', fill);
-  shape.setAttribute('stroke', stroke);
+  shape.setAttribute('fill', c.fill);
+  shape.setAttribute('stroke', c.stroke);
   shape.setAttribute('stroke-width', '0.6');
   shape.setAttribute('stroke-linejoin', 'round');
   return shape;
 }
 
 function getIconTextColor(kind) {
-  if (kind === 'trade') return '#7c2d12';
-  return '#ffffff';
+  return ICON_TEXT_COLORS[kind] || '#ffffff';
 }
 
-function createIconNumber(level, textColor = '#ffffff') {
-  const t = document.createElementNS(SVG_NS, 'text');
+function createIconNumber(level, textColor = '#ffffff', ns = SVG_NS) {
+  const t = document.createElementNS(ns, 'text');
   t.setAttribute('x', String(ICON_HALF));
   t.setAttribute('y', String(ICON_HALF + 0.5));
   t.setAttribute('text-anchor', 'middle');
@@ -82,6 +309,80 @@ function createIconNumber(level, textColor = '#ffffff') {
 function getLabelStyleColors() {
   const isDark = document.documentElement.classList.contains('dark');
   return { fill: isDark ? '#ffffff' : '#000000', stroke: isDark ? '#000000' : '#ffffff' };
+}
+
+/**
+ * Собирает SVG-группу подписи (иконка + клан-тег).
+ * Используется и при живом рендере, и при экспорте PNG — чтобы стили не разъезжались.
+ * @param {{ns:string, labelFill:string, labelStroke:string}} opts
+ * @returns {Element|null} null, если рисовать нечего
+ */
+function buildLabelGroup(id, info, alliance, cfg, ox, oy, colors, opts = {}) {
+  const ns = opts.ns || SVG_NS;
+  const labelFill = opts.labelFill || colors.fill;
+  const labelStroke = opts.labelStroke || colors.stroke;
+
+  let tag = '';
+  let showTag = false;
+  let isOverflowing = false;
+  let isTemplate = false;
+
+  if (alliance) {
+    tag = alliance.tag;
+    const fits = doesTextFit(id, tag, ox, oy, cfg);
+    // Показываем, если влезает ИЛИ включен «показать скрытый текст»
+    showTag = fits || showHiddenLabels;
+    isOverflowing = !fits && showHiddenLabels;
+  } else if (showHiddenLabels) {
+    tag = TEMPLATE_TAG;
+    showTag = true;
+    isTemplate = true;
+    isOverflowing = !doesTextFit(id, tag, ox, oy, cfg);
+  }
+
+  // Иконку рисуем всегда (в т.ч. для showUnassignedIcons без текста)
+  const tagWidth = showTag ? measureTextWidth(tag) : 0;
+  const finalWidth = showTag ? (ICON_SIZE + ICON_GAP + tagWidth) : ICON_SIZE;
+  const startX = -finalWidth / 2;
+
+  const group = document.createElementNS(ns, 'g');
+  group.setAttribute('transform', `translate(${ox + (cfg.dx || 0)} ${oy + (cfg.dy || 0)}) rotate(${cfg.rotation || 0}) scale(${cfg.scale || 1})`);
+
+  const iconG = document.createElementNS(ns, 'g');
+  iconG.setAttribute('transform', `translate(${startX} -${ICON_HALF})`);
+  iconG.appendChild(createIconShape(info.kind, ns));
+  iconG.appendChild(createIconNumber(info.level, getIconTextColor(info.kind), ns));
+  group.appendChild(iconG);
+
+  if (showTag) {
+    const txt = document.createElementNS(ns, 'text');
+    txt.setAttribute('x', String(startX + ICON_SIZE + ICON_GAP));
+    txt.setAttribute('y', '0');
+    txt.setAttribute('text-anchor', 'start');
+    txt.setAttribute('dominant-baseline', 'central');
+    txt.setAttribute('font-family', 'Arial, sans-serif');
+    txt.setAttribute('font-size', '9');
+    txt.setAttribute('font-weight', 'bold');
+    txt.setAttribute('fill', cfg.fill || labelFill);
+
+    if (isOverflowing) {
+      txt.setAttribute('stroke', LABEL_OVERFLOW_STROKE);
+      txt.setAttribute('stroke-width', '2');
+    } else if (isTemplate) {
+      txt.setAttribute('stroke', LABEL_TEMPLATE_STROKE);
+      txt.setAttribute('stroke-width', '1.5');
+      txt.setAttribute('stroke-dasharray', '2, 2');
+    } else {
+      txt.setAttribute('stroke', labelStroke);
+      txt.setAttribute('stroke-width', '1');
+    }
+
+    txt.setAttribute('stroke-linejoin', 'round');
+    txt.setAttribute('paint-order', 'stroke');
+    txt.textContent = tag;
+    group.appendChild(txt);
+  }
+  return group;
 }
 
 const textMeasureCanvas = document.createElement('canvas');
@@ -148,113 +449,106 @@ function buildLabelsLayer() {
   if (!labelsLayer) return;
   labelsLayer.querySelectorAll('.label-group').forEach(el => el.remove());
   labelsLayer.querySelectorAll('.label').forEach(txt => { txt.style.display = 'none'; });
-  const allIds = getAllTerritoryIds();
-  allIds.forEach(id => {
+
+  const colors = getLabelStyleColors();
+  getAllTerritoryIds().forEach(id => {
     const allianceId = territoryAssignments[id];
     const info = getTerritoryLevelLabel(id);
     if (!info) return;
-    
+
     const alliance = allianceId ? allianceMap[allianceId] : null;
-    
+    // Нераспределённую рисуем только если включены иконки или скрытый текст
     if (!alliance && !showUnassignedIcons && !showHiddenLabels) return;
-    
+
     const cfg = labelSettings[id] || {};
-    const dx = cfg.dx || 0, dy = cfg.dy || 0;
-    const rot = cfg.rotation || 0, scale = cfg.scale || 1;
     const srcTxt = labelsLayer.querySelector(`.label[data-id="${id}"]`);
     if (!srcTxt) return;
     const ox = parseFloat(srcTxt.getAttribute('x')) || 0;
     const oy = parseFloat(srcTxt.getAttribute('y')) || 0;
-    
-    let tag = '';
-    let isOverflowing = false;
-    let isTemplate = false;
-    let showTag = false;
 
-    if (alliance) {
-      tag = alliance.tag;
-      const fits = doesTextFit(id, tag, ox, oy, cfg);
-      showTag = fits || showHiddenLabels;
-      isOverflowing = !fits && showHiddenLabels;
-    } else if (showHiddenLabels) {
-      tag = 'XXX';
-      showTag = true;
-      isTemplate = true;
-    }
-
-    const tagWidth = tag ? measureTextWidth(tag) : 0;
-    const finalWidth = showTag ? (ICON_SIZE + ICON_GAP + tagWidth) : ICON_SIZE;
-    const startX = -finalWidth / 2;
-    
-    const group = document.createElementNS(SVG_NS, 'g');
+    const group = buildLabelGroup(id, info, alliance, cfg, ox, oy, colors);
+    if (!group) return;
     group.setAttribute('class', 'label-group');
     group.setAttribute('data-id', id);
     group.setAttribute('pointer-events', 'none');
-    group.setAttribute('transform', `translate(${ox + dx} ${oy + dy}) rotate(${rot}) scale(${scale})`);
-    
-    const iconG = document.createElementNS(SVG_NS, 'g');
-    iconG.setAttribute('transform', `translate(${startX} -${ICON_HALF})`);
-    iconG.appendChild(createIconShape(info.kind));
-    iconG.appendChild(createIconNumber(info.level, getIconTextColor(info.kind)));
-    group.appendChild(iconG);
-    
-    if (showTag) {
-      const colors = getLabelStyleColors();
-      const txt = document.createElementNS(SVG_NS, 'text');
-      txt.setAttribute('x', String(startX + ICON_SIZE + ICON_GAP));
-      txt.setAttribute('y', '0');
-      txt.setAttribute('text-anchor', 'start');
-      txt.setAttribute('dominant-baseline', 'central');
-      txt.setAttribute('font-family', 'Arial, sans-serif');
-      txt.setAttribute('font-size', '9');
-      txt.setAttribute('font-weight', 'bold');
-      txt.setAttribute('fill', cfg.fill || colors.fill);
-      
-      // ⭐ НОВАЯ ЛОГИКА СТИЛЕЙ
-      if (isTemplate) {
-        // Синий пунктир для шаблона
-        txt.setAttribute('stroke', '#3b82f6');
-        txt.setAttribute('stroke-width', '1.5');
-        txt.setAttribute('stroke-dasharray', '2, 2');
-      } else if (isOverflowing) {
-        // Красный для вылезающего текста
-        txt.setAttribute('stroke', '#ef4444');
-        txt.setAttribute('stroke-width', '2');
-      } else {
-        // Стандартный стиль
-        txt.setAttribute('stroke', colors.stroke);
-        txt.setAttribute('stroke-width', '1');
-      }
-      
-      txt.setAttribute('stroke-linejoin', 'round');
-      txt.setAttribute('paint-order', 'stroke');
-      txt.textContent = tag;
-      group.appendChild(txt);
-    }
     labelsLayer.appendChild(group);
   });
 }
 
+// ═══ Категории территорий активного варианта карты ═══
+
+/** Категории текущего варианта карты (Город / Бастион / Торговый пост + свои). */
+export function getCategories() { return categoryList.slice(); }
+export function getCategory(id) { return categoryList.find((c) => c.id === id) || null; }
+export function getActiveMap() { return activeMap; }
+export function getMaxLevels() { return MAX_TERRITORY_LEVELS; }
+
+/**
+ * Id категории территории. Приоритет — настройка карты, которую задал админ.
+ * Иначе категория выводится из буквы id старой карты (D/Z/G/M/C/V → город,
+ * B → бастион, T → торговый пост). У загруженной карты без настройки
+ * возвращается null: категория там ещё не задана.
+ */
+export function getTerritoryCategory(id) {
+  const meta = territoryMeta[id];
+  if (meta?.cat) return meta.cat;
+  if (activeMap) return null;
+  const m = String(id || '').match(/^([A-Z])/);
+  return m ? (LEGACY_CATEGORY_BY_LETTER[m[1]] || null) : null;
+}
+
+/** Форма и цвет маркера категории: 'city' | 'bastion' | 'trade'. */
+export function getTerritoryIcon(id) {
+  const cat = getCategory(getTerritoryCategory(id));
+  return cat ? cat.icon : null;
+}
+
 export function getTerritoryType(id) {
+  if (activeMap) return getTerritoryCategory(id);
   const m = String(id || '').match(/^([A-Z])/);
   return m ? m[1] : null;
 }
+
 export function getTerritoryLevel(id) {
+  const meta = territoryMeta[id];
+  if (meta?.level) return meta.level;
+
+  // Старая карта: уровень у бастионов/торговых постов в id (B6-8 → 6, T-5-4 → 5),
+  // у городов — по типу (деревня — 1, завод — 2, …)
   const s = String(id || '');
-  const m = s.match(/^[A-Z](\d+)?-/);
-  if (!m) return null;
-  if (m[1]) return parseInt(m[1]);
-  const parts = s.split('-');
-  return (parts.length >= 2 && /^\d+$/.test(parts[1])) ? parseInt(parts[1]) : null;
+  const letter = (s.match(/^([A-Z])/) || [])[1] || null;
+  if (letter === 'B' || letter === 'T') {
+    const m = s.match(/^[A-Z](\d+)?-/);
+    if (!m) return null;
+    if (m[1]) return parseInt(m[1]);
+    const parts = s.split('-');
+    return (parts.length >= 2 && /^\d+$/.test(parts[1])) ? parseInt(parts[1]) : null;
+  }
+  return LEVEL_BY_TYPE[letter] || null;
 }
 
 export function getTerritoryLevelLabel(id) {
-  const type = getTerritoryType(id);
-  if (type === 'B') return { prefix: 'B', level: getTerritoryLevel(id), kind: 'bastion' };
-  if (type === 'T') return { prefix: 'T', level: getTerritoryLevel(id), kind: 'trade' };
-  if (type === 'A') return null;
-  const lvl = LEVEL_BY_TYPE[type] || 0;
-  return lvl ? { prefix: 'G', level: lvl, kind: 'city' } : null;
+  const icon = getTerritoryIcon(id);
+  if (!icon) return null;
+  const prefix = icon === 'bastion' ? 'B' : icon === 'trade' ? 'T' : 'G';
+  return { prefix, level: getTerritoryLevel(id), kind: icon };
+}
+
+/** Типы территорий для панели фильтров управляющего (зависят от варианта карты). */
+export function getFilterTypes() {
+  if (!activeMap) return TERRITORY_TYPES;
+  const types = {};
+  categoryList.forEach((cat) => {
+    types[cat.id] = {
+      label: cat.name,
+      labelSingular: cat.name,
+      subs: true,
+      levels: Array.from({ length: MAX_TERRITORY_LEVELS }, (_, i) => i + 1),
+      // Свои названия уровней категории (задаёт админ), если заданы
+      levelNames: cat.levelNames || {},
+    };
+  });
+  return types;
 }
 
 function safeParseViewBox(str) {
@@ -324,12 +618,192 @@ export function canSelectWithAdjacency(territoryId, selectedIds, adjacencyMode) 
   return selectedIds.some(sid => neighbors.has(sid));
 }
 
+function legendRow(kind, label) {
+  const c = ICON_COLORS[kind] || ICON_COLORS.city;
+  return `
+    <div class="map-trade-legend-row">
+      <svg width="12" height="12" viewBox="0 0 12 12"><polygon points="${LEGEND_ICON_POINTS[kind] || LEGEND_ICON_POINTS.city}" fill="${c.fill}" stroke="${c.stroke}" stroke-width="0.8"/></svg>
+      <span>${label}</span>
+    </div>`;
+}
+
+/**
+ * Иконки категорий, которые реально встречаются на карте.
+ * На загруженной карте — категории хотя бы одной настроенной территории
+ * (назначенных союзу или нет), на старой — все типы из id территорий.
+ */
+function presentIcons() {
+  const icons = new Set();
+  getAllTerritoryIds().forEach((id) => {
+    if (activeMap) {
+      const cat = getTerritoryCategory(id);
+      if (!cat) return;
+      const icon = getCategory(cat)?.icon;
+      if (icon) icons.add(icon);
+      return;
+    }
+    const icon = getTerritoryIcon(id);
+    if (icon) icons.add(icon);
+  });
+  return icons;
+}
+
+/** Строки легенды из категорий активного варианта карты. */
+function legendRowsHtml() {
+  const icons = presentIcons();
+  const seen = new Set();
+  return categoryList
+    .filter((cat) => icons.has(cat.icon) && !seen.has(cat.icon) && seen.add(cat.icon))
+    .map((cat) => legendRow(cat.icon, cat.name))
+    .join('');
+}
+
+/**
+ * Легенда в левом нижнем углу. Сворачивается кликом по заголовку;
+ * на мобильных по умолчанию свёрнута, чтобы не закрывать карту.
+ */
 function addTradeLegend(container) {
   if (!container || container.querySelector('.map-trade-legend')) return;
+
+  const isMobile = window.matchMedia(LEGEND_MOBILE_QUERY).matches;
+  const saved = localStorage.getItem(LEGEND_COLLAPSED_KEY);
+  let collapsed = saved === null ? isMobile : saved === 'true';
+
   const el = document.createElement('div');
   el.className = 'map-trade-legend';
-  el.innerHTML = '<span class="map-trade-legend-swatch"></span><span>Торговые посты</span>';
+  el.innerHTML = `
+    <button type="button" class="map-trade-legend-toggle" aria-expanded="false">
+      <i class="fas fa-chevron-up map-trade-legend-chevron"></i>
+      <span>Обозначения</span>
+    </button>
+    <div class="map-trade-legend-body">
+      ${legendRowsHtml()}
+    </div>`;
+
+  const toggle = el.querySelector('.map-trade-legend-toggle');
+  const apply = () => {
+    el.classList.toggle('is-collapsed', collapsed);
+    toggle.setAttribute('aria-expanded', String(!collapsed));
+    toggle.title = collapsed ? 'Развернуть обозначения' : 'Свернуть обозначения';
+  };
+
+  toggle.addEventListener('click', (e) => {
+    e.stopPropagation();
+    collapsed = !collapsed;
+    localStorage.setItem(LEGEND_COLLAPSED_KEY, String(collapsed));
+    apply();
+  });
+  // Клик по легенде не должен доходить до карты (выделение/перетаскивание)
+  el.addEventListener('click', (e) => e.stopPropagation());
+  el.addEventListener('touchstart', (e) => e.stopPropagation(), { passive: true });
+
+  apply();
   container.appendChild(el);
+}
+
+function showTerritoryInfo(id) {
+  const type = getTerritoryType(id);
+  if (!type || type === 'A') return;
+
+  // На тач-устройствах после touchend приходит парный click. Карточка
+  // модальная, но защищаемся и здесь: вторая копия не должна открыться
+  // поверх первой. Окно в процессе закрытия не блокирует новое.
+  if (document.querySelector('.territory-info-overlay:not([data-closing])')) return;
+
+  const cat = getCategory(getTerritoryCategory(id));
+  if (!cat) return;
+
+  const isBastion = cat.icon === 'bastion';
+  const isTrade = cat.icon === 'trade';
+
+  // Уровень: из настройки карты, а для старой карты — из id/типа территории.
+  const lvl = getTerritoryLevel(id);
+  if (!lvl) return;
+
+  // Название конкретного уровня (админ может задавать своё на каждый уровень)
+  const typeLabel = cat.levelNames?.[lvl] || cat.name;
+
+  const allianceId = territoryAssignments[id];
+  const alliance = allianceId ? allianceMap[allianceId] : null;
+  const iconKey = cat.icon;
+  const iconPts = LEGEND_ICON_POINTS[iconKey];
+  const iconC = ICON_COLORS[iconKey];
+  const iconTextY = isBastion ? '7' : isTrade ? '8' : '8';
+
+  const iconHtml = `<svg width="16" height="16" viewBox="0 0 12 12"><polygon points="${iconPts}" fill="${iconC.fill}" stroke="${iconC.stroke}" stroke-width="0.8"/><text x="6" y="${iconTextY}" text-anchor="middle" fill="${ICON_TEXT_COLORS[iconKey] || '#fff'}" font-size="6" font-weight="bold">${lvl}</text></svg>`;
+
+  let title = `${iconHtml} <span class="font-bold text-lg ml-1">${typeLabel}</span>`;
+
+  let ownerHtml = '';
+  if (alliance) {
+    ownerHtml = `<div class="mt-2 text-gray-700 dark:text-gray-300">
+      Занимает <span class="font-bold font-mono px-1 rounded" style="background:${alliance.color}22; color:${alliance.color}">${alliance.tag}</span>
+      ${alliance.name ? `<span class="text-gray-500 ml-1">(${alliance.name})</span>` : ''}
+    </div>`;
+  } else {
+    ownerHtml = `<div class="mt-2 text-gray-500 italic">Свободная территория</div>`;
+  }
+
+  const income = getTerritoryIncome(id);
+  let incomeHtml = '';
+  if (cat.noIncome) {
+    // У торговых постов нет фиксированного дохода — они дают налог с продаж.
+    incomeHtml = `<div class="mt-3 flex items-center gap-2 text-sm bg-gray-50 dark:bg-gray-700/50 p-2 rounded">
+      <span class="text-gray-500 dark:text-gray-400">Доход:</span>
+      <span class="font-bold text-base">Налог с продаж</span>
+    </div>`;
+  } else if (income > 0) {
+    const resName = cat.resourceName || resourceNames[cat.icon === 'bastion' ? 'bastion' : 'city'];
+    incomeHtml = `<div class="mt-3 flex items-center gap-2 text-sm bg-gray-50 dark:bg-gray-700/50 p-2 rounded">
+      <span class="text-gray-500 dark:text-gray-400">Доход:</span>
+      ${resourceImgHtml(resName, 'w-6 h-6 inline align-middle')}
+      <span class="font-bold text-base">${income} ${resName}/ч</span>
+    </div>`;
+  }
+  // Доход не задан — строку не показываем
+
+  // Бонус территории на её уровне (%): может быть и ресурс, и бонус, и ничего
+  const bonusInfo = getTerritoryBonus(id);
+  let bonusHtml = '';
+  if (bonusInfo) {
+    bonusHtml = `<div class="mt-2 flex items-center gap-2 text-sm bg-gray-50 dark:bg-gray-700/50 p-2 rounded">
+      <span class="text-gray-500 dark:text-gray-400">${bonusInfo.name}:</span>
+      <span class="font-bold text-base text-emerald-600 dark:text-emerald-400">+${bonusInfo.value}%</span>
+    </div>`;
+  }
+
+  const overlay = document.createElement('div');
+  overlay.className = 'territory-info-overlay fixed inset-0 bg-black/60 z-[100] flex items-center justify-center p-4 opacity-0 transition-opacity duration-200';
+  overlay.innerHTML = `
+    <div class="bg-white dark:bg-gray-800 rounded-lg shadow-xl w-full max-w-xs overflow-hidden transform scale-95 transition-transform duration-200">
+      <div class="p-4">
+        <div class="flex items-center mb-1">${title}</div>
+        ${ownerHtml}
+        ${incomeHtml}
+        ${bonusHtml}
+        <button id="ti-close" class="w-full mt-4 bg-gray-200 dark:bg-gray-700 text-gray-800 dark:text-gray-200 py-1.5 rounded text-sm hover:bg-gray-300 dark:hover:bg-gray-600">Закрыть</button>
+      </div>
+    </div>
+  `;
+  
+  const container = document.fullscreenElement || document.webkitFullscreenElement || document.body;
+  container.appendChild(overlay);
+  
+  overlay.offsetHeight;
+  overlay.classList.remove('opacity-0');
+  overlay.querySelector('.transform').classList.remove('scale-95');
+
+  const close = () => {
+    // Помечаем окно закрывающимся, чтобы тап по другой территории во время
+    // анимации закрытия мог открыть новую карточку, а не был заблокирован.
+    overlay.dataset.closing = '1';
+    overlay.classList.add('opacity-0');
+    overlay.querySelector('.transform').classList.add('scale-95');
+    setTimeout(() => overlay.remove(), 200);
+  };
+
+  overlay.querySelector('#ti-close').addEventListener('click', close);
+  overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
 }
 
 function addMapControls(container, pz, interactive, handleTerritoryClick, onFullscreenEditToggle) {
@@ -363,8 +837,12 @@ function addMapControls(container, pz, interactive, handleTerritoryClick, onFull
       }
     }
     if (!isFullscreen) {
-      const panTitle = panEnabled ? 'Перемещение включено' : 'Перемещение выключено';
-      html += `<button data-action="togglePan" class="${panEnabled ? 'active' : ''}" title="${panTitle}"><i class="fas fa-arrows-alt"></i></button>`;
+      // В режиме перетаскивания подписей карта не двигается — кнопка это показывает
+      const panActive = panEnabled && !isDragMode;
+      const panTitle = isDragMode
+        ? 'Перемещение отключено: включён режим размещения подписей'
+        : (panEnabled ? 'Перемещение включено' : 'Перемещение выключено');
+      html += `<button data-action="togglePan" class="${panActive ? 'active' : ''}" title="${panTitle}"><i class="fas fa-arrows-alt"></i></button>`;
     }
     controls.innerHTML = html;
   };
@@ -376,8 +854,15 @@ function addMapControls(container, pz, interactive, handleTerritoryClick, onFull
       svg.style.touchAction = 'none';
       svg.querySelectorAll('*').forEach(el => { el.style.touchAction = 'none'; });
     }
-    if (panEnabled) { pz.enablePan(); } else { pz.disablePan(); pz.enableZoom(); if (typeof pz.enableTouchZoom === 'function') pz.enableTouchZoom(); }
+    // В режиме перетаскивания подписей карта не должна двигаться под пальцем/курсором.
+    // Исключение — тач-устройства в полноэкранном режиме: там подпись двигают
+    // тачпадом, а тап по карте выделяет территорию — pan остаётся доступным.
+    const allowPan = panEnabled && (!isDragMode || touchLabelPicking());
+    if (allowPan) { pz.enablePan(); } else { pz.disablePan(); }
+    pz.enableZoom();
   };
+  // setDragMode() из страницы перекрашивает взаимодействие через этот хук
+  refreshPanState = () => { applyInteraction(); render(); };
 
   render();
   applyInteraction();
@@ -385,7 +870,171 @@ function addMapControls(container, pz, interactive, handleTerritoryClick, onFull
   let tapData = null, scrollTouchY = null, scrollMoved = false;
   const TAP_THRESHOLD = 10, SCROLL_THRESHOLD = 5, TAP_TIME_LIMIT = 600;
 
+  const onPointerDown = (e) => {
+    if (!interactive || !isDragMode) return;
+    // На телефоне подпись двигают тачпадом в нижней панели, а тап по карте
+    // должен выделять территорию — перетаскивание пальцем по карте отключено.
+    if (touchLabelPicking() && e.touches) return;
+    // Двумя пальцами — это пинч-зум, а не перетаскивание подписи
+    if (e.touches && e.touches.length > 1) { cancelLabelDrag(); return; }
+    const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+    const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+    let el = document.elementFromPoint(clientX, clientY);
+    if (el && el.closest && el.closest('#labels')) el = null;
+    const territory = el && el.closest ? el.closest('.territory') : null;
+    
+    if (territory && territory.id !== 'A' && territory.classList.contains('selected')) {
+      dragTargetId = territory.id;
+      const settings = labelSettings[dragTargetId] || {};
+      dragStartSettings = { 
+        dx: settings.dx || 0, 
+        dy: settings.dy || 0,
+        rotation: settings.rotation || 0,
+        scale: settings.scale || 1
+      };
+      
+      const svgPoint = svgRoot.createSVGPoint();
+      svgPoint.x = clientX;
+      svgPoint.y = clientY;
+      const ctm = svgRoot.getScreenCTM().inverse();
+      const localPt = svgPoint.matrixTransform(ctm);
+      dragStartPoint = { x: localPt.x, y: localPt.y };
+      
+      isDragging = true;
+      if (e.cancelable) e.preventDefault();
+    }
+  };
+
+  const onPointerMove = (e) => {
+    if (!isDragging || !dragTargetId) return;
+    if (e.touches && e.touches.length > 1) { cancelLabelDrag(); return; }
+    const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+    const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+    
+    const svgPoint = svgRoot.createSVGPoint();
+    svgPoint.x = clientX;
+    svgPoint.y = clientY;
+    const ctm = svgRoot.getScreenCTM().inverse();
+    const localPt = svgPoint.matrixTransform(ctm);
+    
+    const deltaX = localPt.x - dragStartPoint.x;
+    const deltaY = localPt.y - dragStartPoint.y;
+    
+    if (!labelSettings[dragTargetId]) labelSettings[dragTargetId] = { rotation: 0, scale: 1 };
+    labelSettings[dragTargetId].dx = (dragStartSettings.dx || 0) + deltaX;
+    labelSettings[dragTargetId].dy = (dragStartSettings.dy || 0) + deltaY;
+    
+    buildLabelsLayer();
+    if (e.cancelable) e.preventDefault();
+  };
+
+  const onPointerUp = () => {
+    if (isDragging && dragTargetId) {
+      const finalSettings = labelSettings[dragTargetId];
+      saveLabelSettings({ [dragTargetId]: finalSettings });
+      if (typeof window.updateSlidersFromSelection === 'function') window.updateSlidersFromSelection();
+    }
+    isDragging = false;
+    dragTargetId = null;
+    dragStartSettings = null;
+    dragStartPoint = null;
+  };
+
+  container.addEventListener('mousedown', onPointerDown);
+  container.addEventListener('mousemove', onPointerMove);
+  container.addEventListener('mouseup', onPointerUp);
+  container.addEventListener('mouseleave', onPointerUp);
+  container.addEventListener('touchstart', onPointerDown, { passive: false });
+  container.addEventListener('touchmove', onPointerMove, { passive: false });
+  container.addEventListener('touchend', onPointerUp);
+  container.addEventListener('touchcancel', onPointerUp);
+
+  // ─── Пинч-зум двумя пальцами ───
+  // svg-pan-zoom 3.6.1 не умеет масштабировать двумя пальцами: он всегда читает
+  // только touches[0] (touchZoomEnabled/enableTouchZoom в этой версии отсутствуют).
+  // Поэтому жест обрабатываем сами и зовём публичный zoomAtPointBy.
+  //
+  // Масштаб считаем НЕ накопительно (каждый кадр × отношение к предыдущему), а
+  // от старта жеста: zoom = startZoom * (dist / startDist). Накопительный вариант
+  // копит ошибку округления и, если жест упирается в minZoom/maxZoom, «залипает»
+  // на границе — из-за этого при повторном сведении карта сначала прыгала в
+  // обратную сторону.
+  let pinchStartDist = 0;
+  let pinchStartZoom = null;
+  let pinchStartCenter = null;
+
+  const touchDistance = (t1, t2) => Math.hypot(t1.clientX - t2.clientX, t1.clientY - t2.clientY);
+
+  /** Переводит экранную точку в координаты SVG (их ждёт zoomAtPointBy). */
+  const toSvgPoint = (clientX, clientY) => {
+    const ctm = svgRoot.getScreenCTM();
+    if (!ctm) return null;
+    const pt = svgRoot.createSVGPoint();
+    pt.x = clientX;
+    pt.y = clientY;
+    return pt.matrixTransform(ctm.inverse());
+  };
+
+  const onPinchStart = (e) => {
+    if (e.touches.length !== 2) { pinchStartDist = 0; pinchStartZoom = null; return; }
+    cancelLabelDrag();
+    tapData = null;              // пинч — не тап по территории
+    // Библиотека начнёт панорамирование по первому пальцу — на время жеста
+    // гасим pan, иначе карта «уползает» под масштабированием.
+    pz.disablePan();
+    pinchStartDist = touchDistance(e.touches[0], e.touches[1]);
+    pinchStartZoom = pz.getZoom();
+    pinchStartCenter = toSvgPoint(
+      (e.touches[0].clientX + e.touches[1].clientX) / 2,
+      (e.touches[0].clientY + e.touches[1].clientY) / 2,
+    );
+    if (e.cancelable) e.preventDefault();
+  };
+
+  const onPinchMove = (e) => {
+    if (e.touches.length !== 2 || !pinchStartDist || !pinchStartZoom) return;
+    if (e.cancelable) e.preventDefault();
+
+    const dist = touchDistance(e.touches[0], e.touches[1]);
+    if (!dist) return;
+
+    // Точка масштабирования фиксируется на старте жеста: если брать текущую
+    // середину, карта «плывёт» вслед за пальцами и жест кажется рывковым.
+    // getZoom() возвращает относительный зум, поэтому целевой масштаб
+    // пересчитываем в коэффициент к текущему — так границы minZoom/maxZoom
+    // не накапливают ошибку и обратный жест начинается без «отскока».
+    const targetZoom = pinchStartZoom * (dist / pinchStartDist);
+    const currentZoom = pz.getZoom();
+    if (!currentZoom || !pinchStartCenter) return;
+    const factor = targetZoom / currentZoom;
+    if (factor !== 1) pz.zoomAtPointBy(factor, pinchStartCenter);
+
+    container._suppressClick = true;
+  };
+
+  const onPinchEnd = (e) => {
+    if (e.touches.length >= 2) return;
+    if (pinchStartDist) {
+      pinchStartDist = 0;
+      pinchStartZoom = null;
+      pinchStartCenter = null;
+      applyInteraction();        // возвращаем pan согласно текущим режимам
+      setTimeout(() => { container._suppressClick = false; }, 250);
+    }
+  };
+
+  container.addEventListener('touchstart', onPinchStart, { passive: false });
+  container.addEventListener('touchmove', onPinchMove, { passive: false });
+  container.addEventListener('touchend', onPinchEnd, { passive: true });
+  container.addEventListener('touchcancel', onPinchEnd, { passive: true });
+
   const onTouchStart = (e) => {
+    // Новый жест — снимаем подавление click от предыдущего тапа.
+    // Само подавление ставится на touchend и живёт до 700 мс: iOS присылает
+    // парный click с задержкой до 300 мс, и при 250 мс окно информации
+    // успевало открыться второй раз.
+    container._suppressClick = false;
+    if (isDragMode && !touchLabelPicking()) return;
     if (e.touches.length !== 1) { tapData = null; return; }
     const t = e.touches[0];
     tapData = { x: t.clientX, y: t.clientY, time: Date.now(), moved: false };
@@ -393,6 +1042,7 @@ function addMapControls(container, pz, interactive, handleTerritoryClick, onFull
   };
 
   const onTouchMove = (e) => {
+    if (isDragMode && !touchLabelPicking()) return;
     if (e.touches.length !== 1) return;
     const t = e.touches[0];
     if (tapData && !tapData.moved) {
@@ -407,6 +1057,7 @@ function addMapControls(container, pz, interactive, handleTerritoryClick, onFull
   };
 
   const onTouchEnd = (e) => {
+    if (isDragMode && !touchLabelPicking()) return;
     let handled = false;
     if (tapData && !tapData.moved && !scrollMoved) {
       const dt = Date.now() - tapData.time;
@@ -416,7 +1067,11 @@ function addMapControls(container, pz, interactive, handleTerritoryClick, onFull
           let el = document.elementFromPoint(touch.clientX, touch.clientY);
           if (el && el.closest && el.closest('#labels')) el = null;
           const territory = el && el.closest ? el.closest('.territory') : null;
-          if (territory && interactive && !isFullscreen && editMode) {
+          if (territory) {
+            // Решение «показать информацию или выделить» принимает
+            // handleTerritoryClick: он учитывает interactive и режим редактирования.
+            // Раньше здесь стояло `interactive && editMode`, из-за чего тап не
+            // работал у гостя и при выключенном редактировании.
             handled = true;
             try { handleTerritoryClick(territory.id, territory); } catch (err) { console.error(err); }
           }
@@ -424,13 +1079,17 @@ function addMapControls(container, pz, interactive, handleTerritoryClick, onFull
       }
     }
     if (handled || scrollMoved || (tapData && tapData.moved)) {
+      // Гасим парный click после тапа, иначе обработчик сработает дважды.
+      // Флаг снимается на следующем touchstart, таймер — страховка:
+      // iOS присылает click с задержкой до 300 мс.
       container._suppressClick = true;
-      setTimeout(() => { container._suppressClick = false; }, 250);
+      setTimeout(() => { container._suppressClick = false; }, 700);
     }
     tapData = null; scrollTouchY = null; scrollMoved = false;
   };
 
   const onTouchCancel = () => { tapData = null; scrollTouchY = null; scrollMoved = false; };
+  
   container.addEventListener('touchstart', onTouchStart, { passive: true });
   container.addEventListener('touchmove', onTouchMove, { passive: false });
   container.addEventListener('touchend', onTouchEnd, { passive: true });
@@ -438,13 +1097,20 @@ function addMapControls(container, pz, interactive, handleTerritoryClick, onFull
 
   const enterFullscreen = async () => {
     savedEdit = editMode; savedPan = panEnabled; editMode = false; panEnabled = true; isFullscreen = true; fullscreenEditPanel = false;
-    render(); applyInteraction(); container.classList.add('is-fullscreen');
+    container.classList.add('is-fullscreen');
+    // applyInteraction() читает isMapFullscreen(): класс уже должен быть на месте,
+    // иначе режим тачпада (D&D на телефоне) не учтётся и pan останется выключенным.
+    render(); applyInteraction();
     try {
       if (container.requestFullscreen) await container.requestFullscreen();
       else if (container.webkitRequestFullscreen) await container.webkitRequestFullscreen();
       else if (container.msRequestFullscreen) await container.msRequestFullscreen();
       else { container.classList.add('fullscreen-fallback'); document.body.classList.add('no-scroll'); }
-    } catch (e) {}
+    } catch (e) { container.classList.add('fullscreen-fallback'); document.body.classList.add('no-scroll'); }
+    // На iPhone у div нет requestFullscreen, а при CSS-fallback событие
+    // fullscreenchange не приходит вовсе. Будим слушателей, которые
+    // пересчитывают раскладку панелей по факту смены режима.
+    notifyFullscreenLayout();
     setTimeout(() => { pz.resize(); pz.fit(); pz.center(); }, 200);
   };
 
@@ -456,6 +1122,7 @@ function addMapControls(container, pz, interactive, handleTerritoryClick, onFull
       if (document.fullscreenElement) await document.exitFullscreen();
       else if (document.webkitFullscreenElement) await document.webkitExitFullscreen();
     } catch (e) {}
+    notifyFullscreenLayout();
     setTimeout(() => { pz.resize(); pz.fit(); pz.center(); }, 200);
   };
 
@@ -477,7 +1144,10 @@ function addMapControls(container, pz, interactive, handleTerritoryClick, onFull
     else if (action === 'toggleFullscreenEdit') {
       if (!isFullscreen) return;
       fullscreenEditPanel = !fullscreenEditPanel;
-      editMode = fullscreenEditPanel;
+      // На десктопе панель инструментов по-прежнему сразу включает редактирование.
+      // На тач-устройствах editMode остаётся под явным переключателем в панели:
+      // случайный тап по карте не должен менять раскладку.
+      if (!isTouch) editMode = fullscreenEditPanel;
       render();
       if (onFullscreenEditToggle) onFullscreenEditToggle(fullscreenEditPanel);
     }
@@ -485,14 +1155,97 @@ function addMapControls(container, pz, interactive, handleTerritoryClick, onFull
     else if (action === 'fullscreen') { if (isFullscreen) await exitFullscreen(); else await enterFullscreen(); }
   });
   container._getEditMode = () => editMode;
+  container._setEditMode = (val) => {
+    editMode = !!val;
+    render();
+  };
+  // Хук для setMapEditMode() из страниц (переключатель в FS-панели)
+  applyEditModeExternal = (val) => container._setEditMode(val);
+}
+
+/**
+ * Активный вариант карты: ?map=<id> (предпросмотр админа) либо
+ * meta/current.activeMapId. null — работает старая встроенная карта.
+ */
+async function loadActiveMap() {
+  try {
+    const forced = new URLSearchParams(window.location.search).get('map');
+    const id = forced || (await getActiveMapId());
+    if (!id) return null;
+    const map = await getMap(id);
+    if (map && map.svgText) return map;
+    console.warn('[map] Вариант карты не найден или пуст:', id);
+  } catch (e) {
+    console.warn('[map] Не удалось загрузить вариант карты:', e);
+  }
+  return null;
+}
+
+/** Слой подписей обязателен: без него подписи не рисуются вовсе. */
+function ensureLabelsLayer() {
+  if (!svgRoot || svgRoot.getElementById('labels')) return;
+  const g = document.createElementNS(SVG_NS, 'g');
+  g.setAttribute('id', 'labels');
+  svgRoot.appendChild(g);
+}
+
+/**
+ * Для карт, загруженных админом, в SVG нет готовых позиций подписей —
+ * ставим их в геометрический центр каждой территории.
+ */
+function buildMissingLabels() {
+  if (!svgRoot) return;
+  const layer = svgRoot.getElementById('labels');
+  if (!layer) return;
+  const existing = new Set();
+  layer.querySelectorAll('.label[data-id]').forEach((el) => existing.add(el.dataset.id));
+
+  svgRoot.querySelectorAll('.territory').forEach((el) => {
+    if (!el.id || el.id === ARCADIA_ID || existing.has(el.id)) return;
+    let box = null;
+    try { box = el.getBBox(); } catch (e) { /* часть фигур bbox не отдаёт */ }
+    if (!box || (!box.width && !box.height)) return;
+    const txt = document.createElementNS(SVG_NS, 'text');
+    txt.setAttribute('class', 'label');
+    txt.setAttribute('data-id', el.id);
+    txt.setAttribute('x', String(Math.round(box.x + box.width / 2)));
+    txt.setAttribute('y', String(Math.round(box.y + box.height / 2)));
+    layer.appendChild(txt);
+  });
+}
+
+/** Помечает территории классом формы маркера (для обводки торговых постов). */
+function applyTerritoryClasses() {
+  if (!svgRoot) return;
+  svgRoot.querySelectorAll('.territory').forEach((el) => {
+    const icon = getTerritoryIcon(el.id);
+    if (icon) el.classList.add(`icon-${icon}`);
+  });
 }
 
 export async function initMap({ containerId, interactive = false, clickHandler = null, onFullscreenEditToggle = null }) {
   const container = document.getElementById(containerId);
+
+  activeMap = await loadActiveMap();
+  if (activeMap) {
+    categoryList = sanitizeCategories(activeMap.categories);
+    territoryMeta = sanitizeTerritoryMeta(activeMap.territories);
+    originalSvgText = activeMap.svgText;
+  } else {
+    // Старая карта остаётся на месте и работает без изменений
+    categoryList = defaultCategories();
+    territoryMeta = {};
+    try {
+      const res = await fetch('assets/map.svg');
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      originalSvgText = await res.text();
+    } catch (e) {
+      container.innerHTML = `<div class="p-6 text-center text-red-500"><p class="font-bold">Ошибка карты: ${e.message}</p></div>`;
+      return null;
+    }
+  }
+
   try {
-    const res = await fetch('assets/map.svg');
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    originalSvgText = await res.text();
     container.innerHTML = originalSvgText;
   } catch (e) {
     container.innerHTML = `<div class="p-6 text-center text-red-500"><p class="font-bold">Ошибка карты: ${e.message}</p></div>`;
@@ -500,18 +1253,36 @@ export async function initMap({ containerId, interactive = false, clickHandler =
   }
   svgRoot = container.querySelector('svg');
   if (!svgRoot) return null;
+  // Размеры карты задаёт CSS (#game-map — старая карта, .map-svg — загруженные:
+  // у них свой id, поэтому без класса svg остаётся размером по умолчанию 300×150)
+  svgRoot.classList.add('map-svg');
   originalSvgViewBox = safeParseViewBox(svgRoot.getAttribute('viewBox')) || [...FALLBACK_VIEWBOX];
   svgRoot.removeAttribute('width'); svgRoot.removeAttribute('height');
+  ensureLabelsLayer();
+  buildMissingLabels();
+  applyTerritoryClasses();
   addTradeLegend(container);
+
+  await loadResourceNames();
 
   const handleTerritoryClick = (id, el) => {
     if (container._suppressClick) return;
-    if (!interactive) return;
-    if (container.classList.contains('is-fullscreen') && !container._getEditMode()) return;
-    if (!container._getEditMode()) return;
+    if (!interactive) {
+      showTerritoryInfo(id);
+      return;
+    }
+    if (container.classList.contains('is-fullscreen') && !container._getEditMode()) {
+      if (labelPickMode && clickHandler) { clickHandler(id, el); return; }
+      showTerritoryInfo(id);
+      return;
+    }
+    if (!container._getEditMode()) {
+      if (labelPickMode && clickHandler) { clickHandler(id, el); return; }
+      showTerritoryInfo(id);
+      return;
+    }
     if (clickHandler) clickHandler(id, el); else toggleSelection(el);
   };
-  onTerritoryClick = clickHandler;
 
   if (typeof svgPanZoom === 'function') {
     try {
@@ -524,18 +1295,17 @@ export async function initMap({ containerId, interactive = false, clickHandler =
         maxZoom: 12, 
         zoomScaleSensitivity: 0.4, 
         preventClickEventEnabled: false,
-        touchZoomEnabled: true 
+        // Двойной тап библиотека определяет по двум touchstart подряд (<250 мс,
+        // <10 px) — постановка второго пальца в пинче выглядит для неё точно так же
+        // и даёт резкий зум-скачок в начале жеста. Пинч обрабатываем сами.
+        dblClickZoomEnabled: false
       });
       
       panZoom.enableZoom();
-      if (typeof panZoom.enableTouchZoom === 'function') panZoom.enableTouchZoom();
 
-      svgRoot.addEventListener('touchstart', (e) => {
-        if (e.touches.length > 1 && e.cancelable) e.preventDefault();
-      }, { passive: false });
-      svgRoot.addEventListener('touchmove', (e) => {
-        if (e.touches.length > 1 && e.cancelable) e.preventDefault();
-      }, { passive: false });
+      // Пинч-зум обрабатывается в addMapControls (своими touch-обработчиками):
+      // библиотека 3.6.1 не умеет масштабировать двумя пальцами, а жёсткий
+      // preventDefault здесь отменял жест ещё до нашего обработчика.
 
       const doFit = () => { try { panZoom.resize(); panZoom.fit(); panZoom.center(); } catch (e) {} };
       doFit(); requestAnimationFrame(doFit); setTimeout(doFit, 150); setTimeout(doFit, 500);
@@ -595,7 +1365,9 @@ export function setupUnassignedIconsToggle(buttonId) {
   });
 }
 
-export function setHideUnassignedLabels(v) { hideUnassignedLabels = !!v; buildLabelsLayer(); }
+// setHideUnassignedLabels удалён: он писал в переменную, которая нигде не
+// читалась. Свободные территории и так не получают подпись, пока не включены
+// «Иконки» (showUnassignedIcons) или «Скрытый текст» (showHiddenLabels).
 
 function toggleSelection(el) {
   if (el.classList.contains('selected')) { el.classList.remove('selected'); selectedTerritories.delete(el.id); }
@@ -606,6 +1378,7 @@ export function clearSelection() {
   if (!svgRoot) return;
   svgRoot.querySelectorAll('.territory.selected').forEach(t => t.classList.remove('selected'));
   selectedTerritories.clear();
+  labelSelectionHook?.();
 }
 export function getSelected() { return Array.from(selectedTerritories); }
 export function selectTerritory(id, selected = true) {
@@ -614,12 +1387,218 @@ export function selectTerritory(id, selected = true) {
   if (!el) return;
   el.classList.toggle('selected', selected);
   if (selected) selectedTerritories.add(id); else selectedTerritories.delete(id);
+  labelSelectionHook?.();
+}
+
+// Хук «изменился набор выделенных территорий» — нужен нижней панели подписей,
+// чтобы показать тачпад только когда есть что двигать.
+let labelSelectionHook = null;
+export function setLabelSelectionHook(fn) {
+  labelSelectionHook = typeof fn === 'function' ? fn : null;
 }
 
 export function selectAllFiltered(filterFn) {
   if (!svgRoot) return 0;
   let count = 0;
   getAllTerritoryIds().forEach(id => { if (!filterFn || filterFn(id)) { selectTerritory(id, true); count++; } });
+  return count;
+}
+
+/**
+ * Мигающая обводка территорий союза — для страницы гостя.
+ * Карта остаётся доступной: класс только рисует обводку через CSS.
+ * @returns {number} сколько территорий подсвечено
+ */
+export function flashAllianceTerritories(allianceId, durationMs = 5000) {
+  if (!svgRoot) return 0;
+  clearAllianceFlash();
+
+  // Считаем по фактически подсвеченным элементам: в Firestore могут остаться
+  // назначения для территорий, которых нет в текущем SVG.
+  const targets = [];
+  Object.keys(territoryAssignments).forEach(id => {
+    if (territoryAssignments[id] !== allianceId) return;
+    const el = svgRoot.getElementById(id);
+    if (!el || !el.classList.contains('territory')) return;
+    targets.push(el);
+  });
+
+  // Обводка рисуется внутри элемента, поэтому соседи, отрисованные позже,
+  // перекрывают её половину. На время подсветки поднимаем территории в конец
+  // родителя, а после — возвращаем на исходные места.
+  flashOrder = targets.map(el => ({
+    el,
+    parent: el.parentNode,
+    next: el.nextSibling,
+  }));
+  targets.forEach(el => el.parentNode.appendChild(el));
+  targets.forEach(el => el.classList.add('flash'));
+
+  if (targets.length) {
+    // Класс flash-on переключаем из JS: не зависит от CSS-анимации,
+    // поэтому одинаково работает в десктопном и мобильном браузере.
+    flashBlinkOn = false;
+    const blink = () => {
+      flashBlinkOn = !flashBlinkOn;
+      targets.forEach(el => el.classList.toggle('flash-on', flashBlinkOn));
+    };
+    blink();
+    flashBlinkTimer = setInterval(blink, 350);
+    flashTimer = setTimeout(clearAllianceFlash, durationMs);
+  }
+  return targets.length;
+}
+
+/** Снимает мигающую обводку досрочно и восстанавливает порядок элементов. */
+export function clearAllianceFlash() {
+  if (flashTimer) { clearTimeout(flashTimer); flashTimer = null; }
+  if (flashBlinkTimer) { clearInterval(flashBlinkTimer); flashBlinkTimer = null; }
+  flashBlinkOn = false;
+  svgRoot?.querySelectorAll('.territory.flash').forEach(el => el.classList.remove('flash', 'flash-on'));
+  // Возвращаем элементы на исходные позиции (обход в обратном порядке,
+  // чтобы nextSibling каждого был ещё актуален)
+  for (let i = flashOrder.length - 1; i >= 0; i--) {
+    const { el, parent, next } = flashOrder[i];
+    if (!el || !parent) continue;
+    if (next && next.parentNode === parent) parent.insertBefore(el, next);
+    else parent.appendChild(el);
+  }
+  flashOrder = [];
+}
+
+/** Плавно прокручивает страницу к карте (кнопка в списке союзов). */
+export function scrollToMap(containerId = 'map-container') {
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+/**
+ * Плавно вписывает перечисленные территории в кадр карты: подбирает масштаб
+ * так, чтобы они заняли видимую область с отступами, и центрирует их.
+ *
+ * Зум идёт через zoomAtPointBy вокруг центра bbox (точка в SVG-координатах),
+ * а положение каждый кадр доводится panBy по фактическому bbox. Такая схема
+ * самокорректирующаяся: работает и при одновременной прокрутке страницы,
+ * и при изменении размера контейнера.
+ *
+ * @param {string[]} ids
+ * @param {{padding?:number, maxZoom?:number, duration?:number}} opts
+ * @returns {boolean} удалось ли сфокусировать
+ */
+export function focusTerritories(ids, { padding = 0.12, maxZoom = 6, duration = 450 } = {}) {
+  if (!panZoom || !svgRoot) return false;
+  const container = svgRoot.parentElement;
+  if (!container) return false;
+
+  const els = (ids || [])
+    .map(id => svgRoot.getElementById(id))
+    .filter(el => el && el.classList.contains('territory'));
+  if (!els.length) return false;
+
+  // Новый вызов отменяет предыдущую анимацию: иначе два цикла кадров
+  // начнут перетягивать карту друг у друга.
+  const generation = ++focusGeneration;
+
+  const cRect = container.getBoundingClientRect();
+  if (cRect.width < 10 || cRect.height < 10) return false;
+
+  // bbox всех территорий в экранных пикселях
+  const measure = () => {
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    els.forEach(el => {
+      const r = el.getBoundingClientRect();
+      if (!r.width && !r.height) return;
+      minX = Math.min(minX, r.left); minY = Math.min(minY, r.top);
+      maxX = Math.max(maxX, r.right); maxY = Math.max(maxY, r.bottom);
+    });
+    if (!isFinite(minX)) return null;
+    return { minX, minY, maxX, maxY, w: maxX - minX, h: maxY - minY };
+  };
+
+  const start = measure();
+  if (!start || !start.w || !start.h) return false;
+
+  const availW = cRect.width * (1 - padding * 2);
+  const availH = cRect.height * (1 - padding * 2);
+  const fit = Math.min(availW / start.w, availH / start.h);
+  const startZoom = panZoom.getZoom() || 1;
+  const targetZoom = Math.min(maxZoom, Math.max(0.4, startZoom * fit));
+
+  // Точка вращения — центр bbox в координатах SVG (их ждёт zoomAtPointBy)
+  const screenToSvg = (sx, sy) => {
+    const m = svgRoot.getScreenCTM();
+    if (!m) return null;
+    const pt = svgRoot.createSVGPoint();
+    pt.x = sx; pt.y = sy;
+    return pt.matrixTransform(m.inverse());
+  };
+  const pivot = screenToSvg((start.minX + start.maxX) / 2, (start.minY + start.maxY) / 2);
+  if (!pivot) return false;
+
+  const t0 = performance.now();
+
+  // panBy() принимает смещение в координатах viewBox, а bbox меряется в
+  // экранных пикселях — поэтому каждый кадр переводим центры через CTM.
+  const panToward = (b, cr, k) => {
+    const target = screenToSvg(cr.left + cr.width / 2, cr.top + cr.height / 2);
+    const current = screenToSvg((b.minX + b.maxX) / 2, (b.minY + b.maxY) / 2);
+    if (!target || !current) return;
+    const dx = (target.x - current.x) * k;
+    const dy = (target.y - current.y) * k;
+    if (Math.abs(dx) > 1e-3 || Math.abs(dy) > 1e-3) panZoom.panBy({ x: dx, y: dy });
+  };
+
+  const step = (now) => {
+    if (generation !== focusGeneration) return;
+    const p = Math.min(1, (now - t0) / duration);
+    const eased = 1 - Math.pow(1 - p, 3);
+
+    const want = startZoom + (targetZoom - startZoom) * eased;
+    const cur = panZoom.getZoom();
+    if (cur && Math.abs(want / cur - 1) > 1e-4) panZoom.zoomAtPointBy(want / cur, pivot);
+
+    // Контейнер пересчитываем каждый кадр: страница может одновременно
+    // плавно прокручиваться к карте, и центр кадра смещается.
+    const cr = container.getBoundingClientRect();
+    const b = measure();
+    if (b && cr.width > 10 && cr.height > 10) panToward(b, cr, 0.45);
+
+    if (p < 1) { requestAnimationFrame(step); return; }
+
+    // Финальная доводка: убираем остаток смещения без анимации
+    const cr2 = container.getBoundingClientRect();
+    const b2 = measure();
+    if (b2 && cr2.width > 10 && cr2.height > 10) panToward(b2, cr2, 1);
+  };
+  requestAnimationFrame(step);
+  return true;
+}
+
+/**
+ * Вписывает в кадр все территории союза.
+ * @param {string} allianceId
+ * @param {{assignments?:Object}} opts assignments — источник истины в кабинете
+ */
+export function focusAllianceTerritories(allianceId, { assignments = null, ...opts } = {}) {
+  const map = assignments || territoryAssignments;
+  const ids = Object.keys(map).filter(id => map[id] === allianceId);
+  return focusTerritories(ids, opts);
+}
+
+/** Выделяет все территории союза (кабинет управляющего). */
+export function selectAllianceTerritories(allianceId, { additive = false, assignments = null } = {}) {
+  if (!svgRoot) return 0;
+  if (!additive) clearSelection();
+  const map = assignments || territoryAssignments;
+  let count = 0;
+  Object.keys(map).forEach(id => {
+    if (map[id] !== allianceId) return;
+    const el = svgRoot.getElementById(id);
+    if (!el || !el.classList.contains('territory')) return;
+    selectTerritory(id, true);
+    count++;
+  });
   return count;
 }
 
@@ -685,14 +1664,16 @@ export async function saveLabelSettings(newSettings, replace = false) {
 
 export function getTerritoryAssignments() { return { ...territoryAssignments }; }
 
+// Счётчики считаются по форме маркера категории: бастионы / торговые посты /
+// остальные (города и любые добавленные админом категории с иконкой города).
 export function computeAllianceStats(assignments) {
   const stats = {};
   for (const [tid, aid] of Object.entries(assignments || {})) {
     if (!aid) continue;
     if (!stats[aid]) stats[aid] = { bastions: 0, general: 0, trade: 0, total: 0 };
-    const type = getTerritoryType(tid);
-    if (type === 'B') stats[aid].bastions++;
-    else if (type === 'T') stats[aid].trade++;
+    const icon = getTerritoryIcon(tid);
+    if (icon === 'bastion') stats[aid].bastions++;
+    else if (icon === 'trade') stats[aid].trade++;
     else stats[aid].general++;
     stats[aid].total++;
   }
@@ -701,18 +1682,8 @@ export function computeAllianceStats(assignments) {
 
 export async function exportMapPNG(withLabels, theme = 'light') {
   try {
-    if (!originalSvgText) { alert('Карта ещё не загружена.'); return; }
-    const isDark = theme === 'dark';
-    const canvasBg = isDark ? '#1e293b' : '#ffffff';
-    const emptyFill = isDark ? '#334155' : '#ffffff';
-    const arcadiaFill = isDark ? '#0f172a' : '#f4f4f4';
-    const territoryStroke = isDark ? '#94a3b8' : '#000000';
-    const tradeStroke = isDark ? TRADE_STROKE_DARK : TRADE_STROKE_LIGHT;
-    const labelFill = isDark ? '#ffffff' : '#000000';
-    const labelStroke = isDark ? '#000000' : '#ffffff';
-    const legendLine = isDark ? '#334155' : '#cccccc';
-    const legendText = isDark ? '#e2e8f0' : '#000000';
-    const legendBorder = isDark ? '#64748b' : '#000000';
+    if (!originalSvgText) { toast('Карта ещё не загружена', 'error'); return; }
+    const t = EXPORT_THEMES[theme] || EXPORT_THEMES.light;
 
     const parser = new DOMParser();
     const doc = parser.parseFromString(originalSvgText, 'image/svg+xml');
@@ -723,95 +1694,36 @@ export async function exportMapPNG(withLabels, theme = 'light') {
     const labelsLayer = svg.getElementById('labels');
     if (labelsLayer && !withLabels) labelsLayer.remove();
 
-    svg.querySelectorAll('.territory').forEach(t => {
-      const allianceId = territoryAssignments[t.id];
+    svg.querySelectorAll('.territory').forEach(terr => {
+      const allianceId = territoryAssignments[terr.id];
       const alliance = allianceId ? allianceMap[allianceId] : null;
-      t.removeAttribute('class'); t.removeAttribute('style');
-      t.style.fill = alliance ? alliance.color : emptyFill;
-      const isTrade = String(t.id).startsWith('T-');
-      t.style.stroke = isTrade ? tradeStroke : territoryStroke;
-      t.style.strokeWidth = isTrade ? TRADE_STROKE_WIDTH + 'px' : '1px';
-      if (t.id === 'A') t.style.fill = arcadiaFill;
+      terr.removeAttribute('class'); terr.removeAttribute('style');
+      terr.style.fill = alliance ? alliance.color : t.emptyFill;
+      const isTrade = getTerritoryType(terr.id) === 'T';
+      terr.style.stroke = isTrade ? t.tradeStroke : t.territoryStroke;
+      terr.style.strokeWidth = isTrade ? TRADE_STROKE_WIDTH + 'px' : '1px';
+      if (terr.id === ARCADIA_ID) terr.style.fill = t.arcadiaFill;
     });
 
     if (withLabels && labelsLayer) {
       labelsLayer.querySelectorAll('.label-group, .label').forEach(el => el.remove());
-      const NS = 'http://www.w3.org/2000/svg';
       getAllTerritoryIds().forEach(id => {
         const allianceId = territoryAssignments[id];
         const info = getTerritoryLevelLabel(id);
         if (!info) return;
-        
+
         const alliance = allianceId ? allianceMap[allianceId] : null;
-        
         if (!alliance && !showHiddenLabels) return;
 
-        const cfg = labelSettings[id] || {};
-        const dx = cfg.dx || 0, dy = cfg.dy || 0, rot = cfg.rotation || 0, scale = cfg.scale || 1;
         const srcLabel = svgRoot.querySelector(`#labels .label[data-id="${id}"]`);
         if (!srcLabel) return;
         const ox = parseFloat(srcLabel.getAttribute('x')) || 0;
         const oy = parseFloat(srcLabel.getAttribute('y')) || 0;
-        
-        let tag = '';
-        let showTag = false;
-        let isOverflowing = false;
-        let isTemplate = false;
 
-        if (alliance) {
-          tag = alliance.tag;
-          const fits = doesTextFit(id, tag, ox, oy, cfg);
-          showTag = fits || showHiddenLabels;
-          isOverflowing = !fits && showHiddenLabels;
-        } else if (showHiddenLabels) {
-          tag = 'XXX';
-          showTag = true;
-          isTemplate = true;
-        }
-
-        const tagWidth = measureTextWidth(tag);
-        const finalWidth = showTag ? (ICON_SIZE + ICON_GAP + tagWidth) : ICON_SIZE;
-        const startX = -finalWidth / 2;
-
-        const group = document.createElementNS(NS, 'g');
-        group.setAttribute('transform', `translate(${ox + dx} ${oy + dy}) rotate(${rot}) scale(${scale})`);
-
-        const iconG = document.createElementNS(NS, 'g');
-        iconG.setAttribute('transform', `translate(${startX} -${ICON_HALF})`);
-
-        let fill, stroke, points;
-        if (info.kind === 'bastion') { fill = '#7c3aed'; stroke = '#1e1b4b'; points = `${ICON_HALF},0 ${ICON_SIZE},0 ${ICON_SIZE},${ICON_HALF + 3} ${ICON_HALF},${ICON_SIZE} 0,${ICON_HALF + 3} 0,0`; }
-        else if (info.kind === 'trade') { fill = '#f59e0b'; stroke = '#7c2d12'; points = `${ICON_HALF},0 ${ICON_SIZE},${ICON_HALF} ${ICON_HALF},${ICON_SIZE} 0,${ICON_HALF}`; }
-        else { fill = '#3b82f6'; stroke = '#1e3a8a'; points = `0,${ICON_HALF - 1} ${ICON_HALF},0 ${ICON_SIZE},${ICON_HALF - 1} ${ICON_SIZE},${ICON_SIZE} 0,${ICON_SIZE}`; }
-        
-        const shape = document.createElementNS(NS, 'polygon');
-        shape.setAttribute('points', points); shape.setAttribute('fill', fill); shape.setAttribute('stroke', stroke); shape.setAttribute('stroke-width', '0.6'); shape.setAttribute('stroke-linejoin', 'round');
-        iconG.appendChild(shape);
-
-        const num = document.createElementNS(NS, 'text');
-        num.setAttribute('x', String(ICON_HALF)); num.setAttribute('y', String(ICON_HALF + 0.5)); num.setAttribute('text-anchor', 'middle'); num.setAttribute('dominant-baseline', 'central'); num.setAttribute('font-family', 'Arial, sans-serif'); num.setAttribute('font-size', '6.5'); num.setAttribute('font-weight', 'bold'); num.setAttribute('fill', getIconTextColor(info.kind)); num.textContent = String(info.level);
-        iconG.appendChild(num); group.appendChild(iconG);
-
-        if (showTag) {
-          const txt = document.createElementNS(NS, 'text');
-          txt.setAttribute('x', String(startX + ICON_SIZE + ICON_GAP)); txt.setAttribute('y', '0'); txt.setAttribute('text-anchor', 'start'); txt.setAttribute('dominant-baseline', 'central'); txt.setAttribute('font-family', 'Arial, sans-serif'); txt.setAttribute('font-size', '9'); txt.setAttribute('font-weight', 'bold'); txt.setAttribute('fill', cfg.fill || labelFill); 
-          
-          if (isTemplate) {
-            txt.setAttribute('stroke', '#3b82f6');
-            txt.setAttribute('stroke-width', '1.5');
-            txt.setAttribute('stroke-dasharray', '2, 2');
-          } else if (isOverflowing) {
-            txt.setAttribute('stroke', '#ef4444');
-            txt.setAttribute('stroke-width', '2');
-          } else {
-            txt.setAttribute('stroke', labelStroke);
-            txt.setAttribute('stroke-width', '1');
-          }
-          
-          txt.setAttribute('stroke-linejoin', 'round'); txt.setAttribute('paint-order', 'stroke');
-          txt.textContent = tag; group.appendChild(txt);
-        }
-        labelsLayer.appendChild(group);
+        const group = buildLabelGroup(id, info, alliance, labelSettings[id] || {}, ox, oy,
+          { fill: t.labelFill, stroke: t.labelStroke },
+          { ns: SVG_NS, labelFill: t.labelFill, labelStroke: t.labelStroke });
+        if (group) labelsLayer.appendChild(group);
       });
     }
 
@@ -829,28 +1741,37 @@ export async function exportMapPNG(withLabels, theme = 'light') {
     const legend = buildLegend();
     const cols = Math.min(3, Math.max(1, Math.ceil(legend.length / 4)));
     const rows = legend.length ? Math.ceil(legend.length / cols) : 0;
-    const L_FONT = 22, L_LINE = 36, L_PAD = 24, L_SWATCH = 20;
+    const L_FONT = 22, L_LINE = 50, L_PAD = 24, L_SWATCH = 20;
     const legendHeight = legend.length ? L_PAD * 2 + rows * L_LINE : 0;
 
     const canvas = document.createElement('canvas');
     canvas.width = width; canvas.height = mapHeight + legendHeight;
     const ctx = canvas.getContext('2d');
 
-    ctx.fillStyle = canvasBg; ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = t.canvasBg; ctx.fillRect(0, 0, canvas.width, canvas.height);
     ctx.drawImage(img, 0, 0, width, mapHeight);
     URL.revokeObjectURL(url);
 
+    drawTypeLegend(ctx, t, width, mapHeight);
+
     if (legend.length) {
-      ctx.strokeStyle = legendLine; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(0, mapHeight); ctx.lineTo(width, mapHeight); ctx.stroke();
+      ctx.strokeStyle = t.legendLine; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(0, mapHeight); ctx.lineTo(width, mapHeight); ctx.stroke();
       const colWidth = width / cols;
       const totalTerr = (item) => item.bastions + item.general + item.trade;
       legend.forEach((item, i) => {
         const col = Math.floor(i / rows), row = i % rows;
         const x = L_PAD + col * colWidth, y = mapHeight + L_PAD + row * L_LINE + L_LINE / 2;
         ctx.fillStyle = item.color; ctx.fillRect(x, y - L_SWATCH / 2, L_SWATCH, L_SWATCH);
-        ctx.strokeStyle = legendBorder; ctx.lineWidth = 1; ctx.strokeRect(x, y - L_SWATCH / 2, L_SWATCH, L_SWATCH);
-        ctx.fillStyle = legendText; ctx.font = `bold ${L_FONT}px Arial, sans-serif`; ctx.textBaseline = 'middle';
-        ctx.fillText(`${item.rank}. ${item.tag} — ${totalTerr(item)}  |  Б:${item.bastions} Г:${item.general} Т:${item.trade}`, x + L_SWATCH + 10, y);
+        ctx.strokeStyle = t.legendBorder; ctx.lineWidth = 1; ctx.strokeRect(x, y - L_SWATCH / 2, L_SWATCH, L_SWATCH);
+        
+        ctx.fillStyle = t.legendText; ctx.font = `bold ${L_FONT}px Arial, sans-serif`; ctx.textBaseline = 'middle';
+        ctx.fillText(`${item.rank}. ${item.tag} — ${totalTerr(item)}  |  Б:${item.bastions} Г:${item.general} Т:${item.trade}`, x + L_SWATCH + 10, y - 8);
+        
+        const incStr = item.incomeLines || [];
+        if (incStr.length > 0) {
+          ctx.font = `${L_FONT - 4}px Arial, sans-serif`;
+          ctx.fillText(incStr.join('  |  '), x + L_SWATCH + 10, y + 10);
+        }
       });
     }
 
@@ -860,17 +1781,119 @@ export async function exportMapPNG(withLabels, theme = 'light') {
     link.click();
   } catch (err) {
     console.error(err);
-    alert('Ошибка экспорта PNG: ' + err.message);
+    toast('Ошибка экспорта PNG: ' + err.message, 'error');
   }
 }
 
-function buildLegend() {
-  const stats = computeAllianceStats(territoryAssignments);
+/**
+ * Рисует легенду обозначений (иконки типов территорий) в левом нижнем углу
+ * готового PNG — так же, как она выглядит в браузере на карте.
+ * Иконки рисуются векторно по LEGEND_ICON_POINTS, чтобы совпадать с картой.
+ */
+function drawTypeLegend(ctx, t, width, mapHeight) {
+  const icons = presentIcons();
+  const seen = new Set();
+  const rows = categoryList
+    .filter((cat) => icons.has(cat.icon) && !seen.has(cat.icon) && seen.add(cat.icon))
+    .map((cat) => ({ kind: cat.icon, label: cat.name }));
+  if (!rows.length) return;
+
+  const ICON = 26;            // размер иконки в px
+  const GAP_ICON_TEXT = 12;   // отступ между иконкой и подписью
+  const ROW_H = 38;           // высота строки
+  const PAD = 20;             // внутренние отступы плашки
+  const FONT = 22;
+  const MARGIN = 24;          // отступ от края карты
+
+  ctx.font = `${FONT}px Arial, sans-serif`;
+  const textWidth = Math.max(...rows.map((r) => ctx.measureText(r.label).width));
+  const boxW = PAD * 2 + ICON + GAP_ICON_TEXT + textWidth;
+  const boxH = PAD * 2 + rows.length * ROW_H;
+
+  // Плашка в левом нижнем углу карты
+  const boxX = MARGIN;
+  const boxY = mapHeight - MARGIN - boxH;
+
+  ctx.save();
+  ctx.fillStyle = t.legendBg;
+  ctx.strokeStyle = t.legendBorder;
+  ctx.lineWidth = 2;
+  if (typeof ctx.roundRect === 'function') {
+    ctx.beginPath();
+    ctx.roundRect(boxX, boxY, boxW, boxH, 8);
+    ctx.fill();
+    ctx.stroke();
+  } else {
+    ctx.fillRect(boxX, boxY, boxW, boxH);
+    ctx.strokeRect(boxX, boxY, boxW, boxH);
+  }
+
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'left';
+
+  rows.forEach((row, i) => {
+    const cx = boxX + PAD + ICON / 2;
+    const cy = boxY + PAD + i * ROW_H + ROW_H / 2;
+    drawLegendIcon(ctx, row.kind, cx, cy, ICON);
+
+    ctx.fillStyle = t.legendText;
+    ctx.font = `${FONT}px Arial, sans-serif`;
+    ctx.fillText(row.label, boxX + PAD + ICON + GAP_ICON_TEXT, cy);
+  });
+  ctx.restore();
+}
+
+/** Рисует фигуру типа территории по тем же точкам, что и на карте (viewBox 0 0 12 12). */
+function drawLegendIcon(ctx, kind, cx, cy, size) {
+  const pts = (LEGEND_ICON_POINTS[kind] || '').trim().split(/\s+/)
+    .map((pair) => pair.split(',').map(Number))
+    .filter(([x, y]) => Number.isFinite(x) && Number.isFinite(y));
+  if (!pts.length) return;
+
+  const colors = ICON_COLORS[kind] || ICON_COLORS.city;
+  const scale = size / 12;
+  const left = cx - size / 2;
+  const top = cy - size / 2;
+
+  ctx.save();
+  ctx.beginPath();
+  pts.forEach(([px, py], i) => {
+    const x = left + px * scale;
+    const y = top + py * scale;
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  });
+  ctx.closePath();
+  ctx.fillStyle = colors.fill;
+  ctx.fill();
+  ctx.strokeStyle = colors.stroke;
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  ctx.restore();
+}
+
+function buildLegend() {  const stats = computeAllianceStats(territoryAssignments);
+  const incomes = computeAllianceIncomes(territoryAssignments);
   const list = Object.values(allianceMap).sort((a, b) => (a.rank ?? 999) - (b.rank ?? 999));
   return list.map((a, idx) => {
     const s = stats[a.id] || { bastions: 0, general: 0, trade: 0, total: 0 };
-    return { id: a.id, tag: a.tag, color: a.color, rank: idx + 1, ...s };
+    return {
+      id: a.id, tag: a.tag, color: a.color, rank: idx + 1,
+      incomeLines: incomeLinesFor(incomes[a.id] || {}),
+      ...s,
+    };
   }).filter(item => item.total > 0);
+}
+
+/** Строки «Ресурс: N/ч» по категориям союза (для подписи под легендой PNG). */
+function incomeLinesFor(income) {
+  const lines = [];
+  categoryList.forEach((cat) => {
+    const value = income[cat.id] || 0;
+    if (!value || cat.noIncome) return;
+    const name = cat.resourceName || resourceNames[cat.icon === 'bastion' ? 'bastion' : 'city'];
+    lines.push(`${name}: ${value}/ч`);
+  });
+  return lines;
 }
 
 export function getTerritoryTypes() { return TERRITORY_TYPES; }
@@ -882,12 +1905,11 @@ export function getFilteredTerritories(filters) {
   const ids = [];
   getAllTerritoryIds().forEach(id => {
     const type = getTerritoryType(id);
-    if (type === 'B' || type === 'T') {
-      const level = getTerritoryLevel(id);
-      if (filters[type] && filters[type][level]) ids.push(id);
-    } else {
-      if (filters[type]) ids.push(id);
-    }
+    if (!type) return;
+    // Тип без уровней (старые города) — фильтр хранит просто true
+    if (filters[type] === true) { ids.push(id); return; }
+    const level = getTerritoryLevel(id);
+    if (filters[type] && filters[type][level]) ids.push(id);
   });
   return ids;
 }
@@ -910,6 +1932,25 @@ export function toggleIconsExternal() {
   const btn = document.getElementById('btn-toggle-icons');
   if (btn) btn.click();
 }
+
+// ═══ Настройка варианта карты (администратор) ═══
+
+/**
+ * Применяет категории и настройки территорий без перезагрузки страницы:
+ * перекрашивает маркеры и пересчитывает подписи.
+ */
+export function refreshMapMeta({ categories = null, territories = null } = {}) {
+  if (categories) categoryList = sanitizeCategories(categories);
+  if (territories) territoryMeta = sanitizeTerritoryMeta(territories);
+  svgRoot?.querySelectorAll('.territory[class*="icon-"]').forEach((el) => {
+    ['icon-city', 'icon-bastion', 'icon-trade'].forEach((c) => el.classList.remove(c));
+  });
+  applyTerritoryClasses();
+  applyAll();
+}
+
+/** Количество настроенных территорий текущего варианта карты. */
+export function getTerritoryMeta() { return { ...territoryMeta }; }
 
 // ⭐ Функции для Скрытого текста (Админка)
 export function isHiddenLabelsVisible() {

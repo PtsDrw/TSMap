@@ -56,16 +56,118 @@ export function initTheme() {
   const html = document.documentElement;
   const saved = localStorage.getItem('theme');
   const dark = saved === 'dark' || (!saved && window.matchMedia('(prefers-color-scheme: dark)').matches);
-  if (dark) { html.classList.add('dark'); btn.innerHTML = '<i class="fas fa-sun"></i>'; }
+  const sunIcon = '<i class="fas fa-sun"></i>';
+  const moonIcon = '<i class="fas fa-moon"></i>';
+  if (dark) html.classList.add('dark');
+  if (!btn) return;
+  btn.innerHTML = dark ? sunIcon : moonIcon;
   btn.addEventListener('click', () => {
     html.classList.toggle('dark');
     const isDark = html.classList.contains('dark');
     localStorage.setItem('theme', isDark ? 'dark' : 'light');
-    btn.innerHTML = isDark ? '<i class="fas fa-sun"></i>' : '<i class="fas fa-moon"></i>';
+    btn.innerHTML = isDark ? sunIcon : moonIcon;
   });
 }
 
 export const randomId = generateId;
+
+// ⭐ Идентификатор союза: время + случайная часть (crypto, если доступен)
+export function createAllianceId() {
+  const rand = (crypto?.randomUUID)
+    ? crypto.randomUUID().slice(0, 6)
+    : Math.random().toString(36).slice(2, 8);
+  return `al_${Date.now()}_${rand}`;
+}
+
+// ⭐ Безопасная вставка пользовательских данных в innerHTML
+export function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (ch) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[ch]));
+}
+
+// ⭐ Иконки ресурсов: assets/<название ресурса>.png, иначе заглушка «нет изображения»
+const NO_IMAGE = 'assets/no-image.svg';
+
+/** Кандидаты URL иконки ресурса: как написано, затем строчными, затем заглушка. */
+function resourceImgCandidates(name) {
+  const raw = String(name || '').trim();
+  if (!raw) return [NO_IMAGE];
+  const list = [`assets/${encodeURIComponent(raw)}.png`];
+  const low = raw.toLowerCase();
+  if (low !== raw) list.push(`assets/${encodeURIComponent(low)}.png`);
+  list.push(NO_IMAGE);
+  return list;
+}
+
+export function resourceImgUrl(name) {
+  return resourceImgCandidates(name)[0];
+}
+
+/** <img> с иконкой ресурса: при отсутствии файла — заглушка «нет изображения». */
+export function resourceImgHtml(name, className = '') {
+  const list = resourceImgCandidates(name);
+  const first = list[0];
+  const next = list.slice(1).join('|');
+  const err = `var n=this.dataset.next;if(n){var i=n.indexOf('|');this.src=i>=0?n.slice(0,i):n;this.dataset.next=i>=0?n.slice(i+1):'';}else{this.onerror=null;this.src='${NO_IMAGE}';}`;
+  return `<img src="${escapeHtml(first)}" data-next="${escapeHtml(next)}" class="${className}" onerror="${err}">`;
+}
+
+// ⭐ Привязка обработчика по id с предупреждением вместо падения
+export function on(id, event, handler) {
+  const el = document.getElementById(id);
+  if (!el) { console.warn('Не найден элемент:', id); return null; }
+  el.addEventListener(event, handler);
+  return el;
+}
+
+// ⭐ Открытие/закрытие модального окна по id
+export function openModal(id) {
+  const el = document.getElementById(id);
+  if (el) el.classList.remove('hidden');
+  return el;
+}
+
+export function closeModal(id) {
+  const el = document.getElementById(id);
+  if (el) el.classList.add('hidden');
+  return el;
+}
+
+// ⭐ Делегирование: клик по [data-*] внутри контейнера
+export function onDelegated(container, selector, handler) {
+  if (!container) return;
+  container.addEventListener('click', (e) => {
+    const btn = e.target.closest(selector);
+    if (btn) handler(btn, e);
+  });
+}
+
+// ⭐ Единый переключатель «приглушения» блока контролов
+export function setControlsEnabled(el, enabled) {
+  if (!el) return;
+  el.classList.toggle('opacity-50', !enabled);
+  el.classList.toggle('pointer-events-none', !enabled);
+}
+
+// ⭐ Сортировка списка союзов по рангу (нестарые записи — в конец)
+export function sortByRank(list) {
+  return list.sort((a, b) => (a.rank ?? 999) - (b.rank ?? 999));
+}
+
+// ⭐ Пересчёт поле rank после перемещения/удаления
+export function renumberRanks(list) {
+  list.forEach((a, i) => { a.rank = i + 1; });
+  return list;
+}
+
+// ⭐ Проверка уникальности и формата клан-тега
+export function validateTag(tag, list, ignoreId = null) {
+  const value = String(tag || '').trim().toUpperCase();
+  if (!/^[A-ZА-ЯЁ0-9]{3}$/.test(value)) return { ok: false, error: 'Тег — ровно 3 символа' };
+  if (list.some((a) => a.tag === value && a.id !== ignoreId)) return { ok: false, error: 'Тег уже используется' };
+  return { ok: true, tag: value };
+}
 
 // ⭐ Хелпер для поиска контейнера (чтобы окна работали в полноэкранном режиме)
 function getModalContainer() {

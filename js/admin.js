@@ -2,106 +2,142 @@ import { db } from './firebase-config.js';
 import {
   collection, getDocs, doc, setDoc, deleteDoc, updateDoc, serverTimestamp
 } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
-import { initTheme, generateKey, toast, customConfirm, customPrompt } from './utils.js';
 import {
-  initMap, toggleLabels, exportMapPNG, getLabelSettings, saveLabelSettings,
+  initTheme, generateKey, toast, customConfirm, customPrompt,
+  openModal, closeModal, on, escapeHtml, createAllianceId, validateTag,
+  renumberRanks, setControlsEnabled,
+} from './utils.js';
+import {
+  initMap, exportMapPNG, getLabelSettings, saveLabelSettings,
   selectTerritory, getSelected, clearSelection, selectAllFiltered, getAllTerritoryIds,
-  setLabelSettings, setPreviewData, setupLabelsToggle, computeAllianceStats,
-  setupUnassignedIconsToggle, isLabelsVisible, isUnassignedIconsVisible,
-  toggleLabelsExternal, toggleIconsExternal,
-  isHiddenLabelsVisible, toggleHiddenLabelsExternal // ⭐ НОВОЕ
+  setLabelSettings, setPreviewData, setupLabelsToggle, setupUnassignedIconsToggle,
+  computeAllianceStats, computeAllianceIncomes, computeAllianceBonuses,
+  isLabelsVisible, isUnassignedIconsVisible,
+  isHiddenLabelsVisible, toggleHiddenLabelsExternal,
+  setLabelEditMode as setLabelEditModeCore, setDragMode,
+  setMapEditMode, isMapEditMode,
+  getActiveMap, getCategories, getTerritoryMeta, refreshMapMeta,
+  getTerritoryCategory, getTerritoryLevel,
 } from './map-core.js';
+import {
+  listMaps, getMap, deleteMap, createMap, saveMap, setActiveMapId, getActiveMapId,
+  normalizeMapSvg, defaultCategories, sanitizeCategories, emptyIncome, emptyBonus,
+  makeCategoryId, legacyTerritories, CATEGORY_ICONS, BONUS_TYPES,
+} from './maps-store.js';
 import { requireAuth, logout } from './auth.js';
 import { pickUniqueColor } from './palette.js';
+import {
+  renderAlliancesRanking, renderAllianceSelect, syncLabelSliders,
+  patchSelectedLabels, resetLabelCfg, shuffleAllianceColors, paintToolButton,
+} from './common-ui.js';
+import { createFsPanel, setFsPanelVisible, syncFsMode, syncFsAdjacency } from './fs-panel.js';
+import {
+  DEFAULT_LABEL_CFG, ICONS, MODES, ARCADIA_ID, MAX_TERRITORY_LEVELS,
+  LEGACY_CATEGORY_BY_LETTER, LEVEL_BY_TYPE,
+} from './constants.js';
 
 let currentKeyId = null;
 let workingAlliances = [];
 let workingAssignments = {};
 let selectedAllianceId = null;
-let mode = 'territory-to-alliance';
+let mode = MODES.territoryToAlliance;
 let hasUnsavedChanges = false;
+let labelEditMode = false;
+let isMultiSelect = true;
+
+/* ═══════════════════════════════════════════════════════════════
+   ИНИЦИАЛИЗАЦИЯ
+   ═══════════════════════════════════════════════════════════════ */
 
 document.addEventListener('DOMContentLoaded', async () => {
-  console.log('[admin] DOMContentLoaded');
   if (!requireAuth(['admin'])) return;
   initTheme();
 
-  const logoutBtn = document.getElementById('btn-logout');
-  if (logoutBtn) logoutBtn.addEventListener('click', logout);
+  on('btn-logout', 'click', logout);
 
-  try {
-    const map = await initMap({ containerId: 'map-container', interactive: true, clickHandler: onTerritoryClick });
-    if (!map) {
-      console.error('[admin] initMap returned null');
-      toast('Карта не загружена — проверьте assets/map.svg', 'error');
-    }
-  } catch (e) {
-    console.error('[admin] initMap failed:', e);
-    toast('Ошибка карты: ' + e.message, 'error');
+  const map = await initMap({
+    containerId: 'map-container',
+    interactive: true,
+    clickHandler: onTerritoryClick,
+    onFullscreenEditToggle: (active) => setFsPanelVisible(active, { onShown: updateSlidersFromSelection }),
+  });
+
+  if (!map) {
+    toast('Карта не загружена — проверьте assets/map.svg', 'error');
+  } else {
+    initFsPanel();
   }
 
   try {
     await loadMapData();
-    console.log('[admin] data loaded:', workingAlliances.length, 'alliances,', Object.keys(workingAssignments).length, 'assignments');
   } catch (e) {
     console.error('[admin] loadMapData failed:', e);
     toast('Ошибка данных: ' + e.message, 'error');
   }
 
   try { await renderKeysList(); } catch (e) { console.error('[admin] renderKeysList:', e); }
-  try { renderAlliances(); } catch (e) { console.error('[admin] renderAlliances:', e); }
-  try { renderAllianceSelect(); } catch (e) { console.error('[admin] renderAllianceSelect:', e); }
+  renderAll();
 
-  try { initKeyModal(); } catch (e) { console.error('[admin] initKeyModal:', e); }
-  try { initAllianceModal(); } catch (e) { console.error('[admin] initAllianceModal:', e); }
-  try { initMapDataControls(); } catch (e) { console.error('[admin] initMapDataControls:', e); }
-  try { initLabelControls(); } catch (e) { console.error('[admin] initLabelControls:', e); }
-  try { initToolbar(); } catch (e) { console.error('[admin] initToolbar:', e); }
+  initKeyModal();
+  initAllianceModal();
+  initMapDataControls();
+  initLabelControls();
+  initToolbar();
+  initMapManager();
+  try { await initMapManager(); } catch (e) { console.error('[admin] initMapManager:', e); }
 
   window.addEventListener('beforeunload', (e) => {
-    if (hasUnsavedChanges) {
-      e.preventDefault();
-      e.returnValue = '';
-    }
+    if (hasUnsavedChanges) { e.preventDefault(); e.returnValue = ''; }
   });
-
-  console.log('[admin] init complete');
 });
 
 async function loadMapData() {
   const al = await getDocs(collection(db, 'alliances'));
   workingAlliances = [];
-  al.forEach(d => workingAlliances.push({ id: d.id, ...d.data() }));
+  al.forEach((d) => workingAlliances.push({ id: d.id, ...d.data() }));
   workingAlliances.sort((a, b) => (a.rank ?? 999) - (b.rank ?? 999));
 
   const tt = await getDocs(collection(db, 'territories'));
   workingAssignments = {};
-  tt.forEach(d => workingAssignments[d.id] = d.data().allianceId);
+  tt.forEach((d) => { workingAssignments[d.id] = d.data().allianceId; });
 
   applyWorking();
 }
 
 function applyWorking() {
   setPreviewData(
-    Object.fromEntries(workingAlliances.map(a => [a.id, a])),
+    Object.fromEntries(workingAlliances.map((a) => [a.id, a])),
     workingAssignments
   );
 }
 
-function onTerritoryClick(id, el) {
-  if (id === 'A') return;
+function renderAll() {
+  renderAlliances();
+  renderAllianceSelect(workingAlliances, selectedAllianceId);
+}
 
-  if (mode === 'territory-to-alliance') {
+/* ═══════════════════════════════════════════════════════════════
+   КЛИК ПО ТЕРРИТОРИИ
+   ═══════════════════════════════════════════════════════════════ */
+
+function onTerritoryClick(id, el) {
+  if (id === ARCADIA_ID) return;
+
+  if (labelEditMode) {
     const isSel = el.classList.contains('selected');
+    if (!isMultiSelect) clearSelection();
     selectTerritory(id, !isSel);
+    updateSlidersFromSelection();
+    return;
+  }
+
+  if (mode === MODES.territoryToAlliance) {
+    selectTerritory(id, !el.classList.contains('selected'));
     updateSlidersFromSelection();
   } else {
     if (!selectedAllianceId) { toast('Сначала выберите союз', 'error'); return; }
-    if (workingAssignments[id] === selectedAllianceId) {
-      delete workingAssignments[id];
-    } else {
-      workingAssignments[id] = selectedAllianceId;
-    }
+    if (workingAssignments[id] === selectedAllianceId) delete workingAssignments[id];
+    else workingAssignments[id] = selectedAllianceId;
     hasUnsavedChanges = true;
     applyWorking();
     renderAlliances();
@@ -118,21 +154,32 @@ function applyAllianceToSelected(silent = false) {
     if (!silent) toast('Сначала выберите территории на карте', 'error');
     return;
   }
-  const alliance = workingAlliances.find(a => a.id === selectedAllianceId);
+  const alliance = workingAlliances.find((a) => a.id === selectedAllianceId);
   if (!alliance) { if (!silent) toast('Союз не найден', 'error'); return; }
 
-  sel.forEach(id => { workingAssignments[id] = selectedAllianceId; });
+  sel.forEach((id) => { workingAssignments[id] = selectedAllianceId; });
   clearSelection();
-  applyWorking();
   hasUnsavedChanges = true;
+  applyWorking();
   renderAlliances();
   toast(`Назначено: ${sel.length} → ${alliance.tag}`, 'success');
 }
 
-async function saveMapData() {
-  try {
-    toast('Сохранение...', 'info');
+function setEditMode(newMode) {
+  if (labelEditMode) return toast('Выключите режим надписей', 'error');
+  mode = newMode;
+  syncFsMode(newMode);
+  clearSelection();
+  return true;
+}
 
+/* ═══════════════════════════════════════════════════════════════
+   СОХРАНЕНИЕ КАРТЫ
+   ═══════════════════════════════════════════════════════════════ */
+
+async function saveMapData() {
+  toast('Сохранение...', 'info');
+  try {
     const oldTt = await getDocs(collection(db, 'territories'));
     for (const d of oldTt.docs) await deleteDoc(doc(db, 'territories', d.id));
     for (const [tid, aid] of Object.entries(workingAssignments)) {
@@ -143,9 +190,7 @@ async function saveMapData() {
     for (const d of oldAl.docs) await deleteDoc(doc(db, 'alliances', d.id));
     for (let i = 0; i < workingAlliances.length; i++) {
       const a = workingAlliances[i];
-      await setDoc(doc(db, 'alliances', a.id), {
-        tag: a.tag, name: a.name || '', color: a.color, rank: i + 1
-      });
+      await setDoc(doc(db, 'alliances', a.id), { tag: a.tag, name: a.name || '', color: a.color, rank: i + 1 });
     }
 
     hasUnsavedChanges = false;
@@ -156,13 +201,16 @@ async function saveMapData() {
   }
 }
 
-/* ═══ КЛЮЧИ ═══ */
+/* ═══════════════════════════════════════════════════════════════
+   КЛЮЧИ ДОСТУПА
+   ═══════════════════════════════════════════════════════════════ */
+
 async function renderKeysList() {
   const list = document.getElementById('keys-list');
   if (!list) return;
   const snap = await getDocs(collection(db, 'access_keys'));
   const keys = [];
-  snap.forEach(d => keys.push({ id: d.id, ...d.data() }));
+  snap.forEach((d) => keys.push({ id: d.id, ...d.data() }));
   keys.sort((a, b) => (b.createdAt?.toDate?.() || 0) - (a.createdAt?.toDate?.() || 0));
 
   if (!keys.length) {
@@ -175,13 +223,13 @@ async function renderKeysList() {
       <span class="text-gray-400 w-4 text-center">${i + 1}.</span>
       <div class="flex-1 min-w-0">
         <div class="font-medium truncate flex items-center gap-1">
-          ${k.name}
+          ${escapeHtml(k.name)}
           ${k.isMainManager ? '<span class="text-purple-500" title="Главный">★</span>' : ''}
           ${k.isRevoked ? '<span class="text-red-500 text-[10px]">(отозван)</span>' : ''}
         </div>
-        <div class="font-mono text-gray-500 truncate text-[11px]">${k.key}</div>
+        <div class="font-mono text-gray-500 truncate text-[11px]">${escapeHtml(k.key)}</div>
       </div>
-      <button class="copy-key text-blue-500 hover:text-blue-700 px-0.5" data-key="${k.key}" title="Копировать"><i class="fas fa-copy"></i></button>
+      <button class="copy-key text-blue-500 hover:text-blue-700 px-0.5" data-key="${escapeHtml(k.key)}" title="Копировать"><i class="fas fa-copy"></i></button>
       <button class="toggle-key text-${k.isRevoked ? 'green' : 'yellow'}-500 hover:opacity-80 px-0.5" data-id="${k.id}" data-revoked="${k.isRevoked}" title="${k.isRevoked ? 'Восстановить' : 'Отозвать'}">
         <i class="fas fa-${k.isRevoked ? 'check-circle' : 'ban'}"></i>
       </button>
@@ -189,15 +237,19 @@ async function renderKeysList() {
     </div>
   `).join('');
 
-  list.querySelectorAll('.copy-key').forEach(b => b.addEventListener('click', () => {
-    navigator.clipboard.writeText(b.dataset.key);
-    toast('Ключ скопирован', 'success');
+  list.querySelectorAll('.copy-key').forEach((b) => b.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(b.dataset.key);
+      toast('Ключ скопирован', 'success');
+    } catch { toast('Не удалось скопировать', 'error'); }
   }));
-  list.querySelectorAll('.toggle-key').forEach(b => b.addEventListener('click', async () => {
+
+  list.querySelectorAll('.toggle-key').forEach((b) => b.addEventListener('click', async () => {
     await updateDoc(doc(db, 'access_keys', b.dataset.id), { isRevoked: b.dataset.revoked !== 'true' });
     await renderKeysList();
   }));
-  list.querySelectorAll('.delete-key').forEach(b => b.addEventListener('click', async () => {
+
+  list.querySelectorAll('.delete-key').forEach((b) => b.addEventListener('click', async () => {
     if (await customConfirm('Удалить ключ?')) {
       await deleteDoc(doc(db, 'access_keys', b.dataset.id));
       await renderKeysList();
@@ -206,201 +258,656 @@ async function renderKeysList() {
 }
 
 function initKeyModal() {
-  const modal = document.getElementById('modal-key');
   const gen = document.getElementById('key-gen');
   const nameInput = document.getElementById('key-name');
   const mainCheck = document.getElementById('key-main');
 
-  document.getElementById('btn-create-key').addEventListener('click', (e) => {
+  on('btn-create-key', 'click', (e) => {
     e.stopPropagation();
     currentKeyId = null;
     gen.value = generateKey();
     nameInput.value = '';
     mainCheck.checked = false;
-    modal.classList.remove('hidden');
+    openModal('modal-key');
   });
-  document.getElementById('btn-regen-key').addEventListener('click', () => { gen.value = generateKey(); });
-  document.getElementById('btn-close-key').addEventListener('click', () => modal.classList.add('hidden'));
+  on('btn-regen-key', 'click', () => { gen.value = generateKey(); });
+  on('btn-close-key', 'click', () => closeModal('modal-key'));
 
-  document.getElementById('btn-save-key').addEventListener('click', async () => {
+  on('btn-save-key', 'click', async () => {
     const name = nameInput.value.trim();
     if (!name) return toast('Введите имя', 'error');
     try {
       if (currentKeyId) {
         await updateDoc(doc(db, 'access_keys', currentKeyId), {
-          name, isMainManager: mainCheck.checked, key: gen.value
+          name, isMainManager: mainCheck.checked, key: gen.value,
         });
       } else {
-        const id = Date.now().toString();
-        await setDoc(doc(db, 'access_keys', id), {
+        await setDoc(doc(db, 'access_keys', Date.now().toString()), {
           key: gen.value,
           name,
           isMainManager: mainCheck.checked,
           isRevoked: false,
-          createdAt: serverTimestamp()
+          createdAt: serverTimestamp(),
         });
       }
-      modal.classList.add('hidden');
+      closeModal('modal-key');
       toast('Сохранено', 'success');
       await renderKeysList();
     } catch (e) { toast(e.message, 'error'); }
   });
 }
 
-/* ═══ СОЮЗЫ ═══ */
-function renderAlliances() {
-  const list = document.getElementById('alliances-ranking');
-  if (!list) return;
-  if (!workingAlliances.length) {
-    list.innerHTML = '<p class="text-center text-gray-500 py-2 text-xs">Нет союзов. Нажмите «+».</p>';
-    return;
+/* ═══════════════════════════════════════════════════════════════
+   ВАРИАНТЫ КАРТ (загрузка SVG, категории, уровни, добыча)
+   ═══════════════════════════════════════════════════════════════ */
+
+let currentMap = null;        // запись карты из Firestore (null — встроенная карта)
+let workingCategories = [];   // категории открытого варианта карты
+let workingTerritories = {};  // { territoryId: { cat, level } }
+
+const ICON_LABELS = { city: 'Город', bastion: 'Бастион', trade: 'Торговый пост' };
+// Короткие подписи бонусов для узких селектов в таблице уровней
+const BONUS_SHORT = {
+  attack: 'Бонус к атаке',
+  training: 'Обучение',
+  production: 'Производство',
+  construction: 'Строительство',
+  research: 'Исследование',
+};
+
+function initMapManager() {
+  currentMap = getActiveMap();
+  workingCategories = getCategories();
+  workingTerritories = getTerritoryMeta();
+
+  renderCategorySelect();
+  renderLevelSelect();
+  renderMapInfo();
+  // Один раз превращаем встроенную карту в вариант «Season 3», затем список
+  ensureSeason3().then(renderMapsList).catch(() => renderMapsList());
+
+  const fileInput = document.getElementById('input-map-svg');
+  on('btn-upload-map', 'click', () => fileInput?.click());
+  on('input-map-svg', 'change', handleMapUpload);
+
+  on('btn-manage-categories', 'click', openCategoriesModal);
+  on('btn-close-categories', 'click', () => closeModal('modal-categories'));
+  on('btn-add-category', 'click', addCategoryRow);
+  on('btn-save-categories', 'click', saveCategoriesFromModal);
+
+  on('maps-list', 'click', handleMapsListClick);
+  on('cat-select', 'change', updateCategoryHint);
+  on('btn-apply-category', 'click', applyCategoryToSelected);
+  on('btn-clear-category', 'click', clearCategoryFromSelected);
+
+  const list = document.getElementById('categories-list');
+  if (list) {
+    list.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-action="del-cat"]');
+      if (!btn) return;
+      readCategoriesModal();
+      workingCategories.splice(parseInt(btn.dataset.delIdx, 10), 1);
+      renderCategoriesModal();
+    });
   }
-
-  const stats = computeAllianceStats(workingAssignments);
-
-  list.innerHTML = workingAlliances.map((a, i) => {
-    const s = stats[a.id] || { bastions: 0, general: 0, trade: 0, total: 0 };
-    return `
-      <div class="flex items-center gap-1 py-1.5 border-b dark:border-gray-700 text-xs">
-        <span class="w-3 h-3 rounded-full flex-shrink-0" style="background:${a.color}"></span>
-        <div class="flex-1 min-w-0">
-          <div class="flex items-baseline gap-1">
-            <span class="text-gray-500">${i + 1}.</span>
-            <span class="font-mono font-semibold">${a.tag}</span>
-            <span class="text-gray-500 truncate">${a.name || ''}</span>
-          </div>
-          <div class="text-[10px] text-gray-500 dark:text-gray-400 flex flex-wrap gap-x-2">
-            <span><b class="text-gray-700 dark:text-gray-200">${s.total}</b> всего</span>
-            <span>Б:<b class="text-gray-700 dark:text-gray-200">${s.bastions}</b></span>
-            <span>Г:<b class="text-gray-700 dark:text-gray-200">${s.general}</b></span>
-            <span>Т:<b class="text-gray-700 dark:text-gray-200">${s.trade}</b></span>
-          </div>
-        </div>
-        <button class="rank-up text-blue-500 px-0.5 disabled:opacity-30" data-id="${a.id}" ${i === 0 ? 'disabled' : ''}><i class="fas fa-arrow-up"></i></button>
-        <button class="rank-down text-blue-500 px-0.5 disabled:opacity-30" data-id="${a.id}" ${i === workingAlliances.length - 1 ? 'disabled' : ''}><i class="fas fa-arrow-down"></i></button>
-        <button class="edit-alliance text-yellow-600 px-0.5" data-id="${a.id}"><i class="fas fa-pen"></i></button>
-        <button class="del-alliance text-red-500 px-0.5" data-id="${a.id}"><i class="fas fa-trash"></i></button>
-      </div>`;
-  }).join('');
-
-  list.querySelectorAll('.rank-up').forEach(b => b.addEventListener('click', () => moveRank(b.dataset.id, -1)));
-  list.querySelectorAll('.rank-down').forEach(b => b.addEventListener('click', () => moveRank(b.dataset.id, 1)));
-  list.querySelectorAll('.edit-alliance').forEach(b => b.addEventListener('click', () => editAlliance(b.dataset.id)));
-  list.querySelectorAll('.del-alliance').forEach(b => b.addEventListener('click', () => deleteAlliance(b.dataset.id)));
 }
 
-function renderAllianceSelect() {
-  const sel = document.getElementById('alliance-select');
+function renderMapInfo() {
+  const el = document.getElementById('current-map-info');
+  if (!el) return;
+  const name = currentMap?.name || 'Встроенная карта 217 штата';
+  const total = getAllTerritoryIds().length;
+  const configured = Object.keys(workingTerritories).length;
+  el.innerHTML = `<i class="fas fa-map-marked-alt mr-1"></i>Открыта: <b>${escapeHtml(name)}</b><br>
+    Настроено территорий: ${configured} из ${total}${currentMap ? '' : ' (встроенная карта не настраивается)'}`;
+  updateCategoryHint();
+}
+
+function renderCategorySelect() {
+  const sel = document.getElementById('cat-select');
   if (!sel) return;
-  const cur = sel.value;
-  sel.innerHTML = '<option value="">— Выберите —</option>' +
-    workingAlliances.map(a => `<option value="${a.id}">${a.tag}${a.name ? ' — ' + a.name : ''}</option>`).join('');
-  if (workingAlliances.some(a => a.id === cur)) sel.value = cur;
-  if (selectedAllianceId && workingAlliances.some(a => a.id === selectedAllianceId)) sel.value = selectedAllianceId;
+  sel.innerHTML = workingCategories
+    .map((c) => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)}</option>`)
+    .join('');
+}
+
+function renderLevelSelect() {
+  const sel = document.getElementById('level-select');
+  if (!sel) return;
+  sel.innerHTML = Array.from({ length: MAX_TERRITORY_LEVELS }, (_, i) =>
+    `<option value="${i + 1}">${i + 1} уровень</option>`).join('');
+}
+
+/** Короткая сводка по категории: сколько территорий и сколько даёт каждый уровень. */
+function updateCategoryHint() {
+  const hint = document.getElementById('category-hint');
+  if (!hint) return;
+  if (!currentMap) {
+    hint.textContent = 'Категории и уровни назначаются у загруженного варианта карты: загрузите SVG кнопкой «Варианты карт».';
+    return;
+  }
+  const catId = document.getElementById('cat-select')?.value;
+  const cat = workingCategories.find((c) => c.id === catId);
+  if (!cat) { hint.textContent = ''; return; }
+  const count = Object.values(workingTerritories).filter((m) => m.cat === cat.id).length;
+  const parts = [`${cat.name}: ${count} терр.`];
+  if (!cat.noIncome) {
+    const levels = [];
+    for (let lvl = 1; lvl <= MAX_TERRITORY_LEVELS; lvl++) {
+      const v = cat.income?.[lvl] || 0;
+      if (v > 0) levels.push(`${lvl} ур. — ${v}`);
+    }
+    parts.push(`Добыча: ${levels.length ? levels.join(', ') : 'не задана'}`);
+  } else {
+    parts.push('Добыча не задаётся');
+  }
+  const bl = [];
+  for (let lvl = 1; lvl <= MAX_TERRITORY_LEVELS; lvl++) {
+    const v = cat.bonus?.[lvl] || 0;
+    if (!(v > 0)) continue;
+    const type = BONUS_TYPES.find((b) => b.id === cat.bonusType?.[lvl]);
+    bl.push(`${lvl} ур. — ${(BONUS_SHORT[type?.id] || type?.name || 'бонус')} +${v}%`);
+  }
+  if (bl.length) parts.push(`Бонусы: ${bl.join(', ')}`);
+  hint.textContent = parts.join(' · ');
+}
+
+/** Выделение на карте меняет подсказку и подставляет категорию первой территории. */
+function syncCategorySelects() {
+  const ids = getSelected();
+  if (!ids.length) return;
+  const first = ids[0];
+  const cat = getTerritoryCategory(first);
+  const lvl = getTerritoryLevel(first);
+  const catSel = document.getElementById('cat-select');
+  const lvlSel = document.getElementById('level-select');
+  if (catSel && cat && [...catSel.options].some((o) => o.value === cat)) catSel.value = cat;
+  if (lvlSel && lvl) lvlSel.value = String(lvl);
+  updateCategoryHint();
+}
+
+/* ─── Список карт ─── */
+
+async function renderMapsList() {
+  const list = document.getElementById('maps-list');
+  if (!list) return;
+  list.innerHTML = '<p class="text-xs text-gray-400">Загрузка...</p>';
+  let maps = [];
+  let activeId = null;
+  try {
+    maps = await listMaps();
+    activeId = await getActiveMapId();
+  } catch (e) {
+    list.innerHTML = `<p class="text-xs text-red-500">Ошибка списка карт: ${escapeHtml(e.message)}</p>`;
+    return;
+  }
+  // Встроенная карта 217 штата — она же вариант «Season 3» (создаётся автоматически)
+  const hasSeason3 = maps.some((m) => m.name === 'Season 3');
+  const builtIn = hasSeason3 ? '' : `
+    <div class="border dark:border-gray-700 rounded p-2 mb-1.5 ${activeId === null ? 'ring-2 ring-green-500' : ''}">
+      <div class="flex items-center gap-1.5">
+        <span class="font-semibold truncate flex-1">Season 3</span>
+        ${activeId === null ? '<span class="text-[9px] px-1 py-0.5 rounded bg-green-600 text-white">активна</span>' : ''}
+      </div>
+      <div class="text-[10px] text-gray-500 mt-0.5">Встроенная карта 217 штата</div>
+      <div class="flex gap-1 mt-1.5">
+        ${activeId === null ? '' : '<button data-action="activate-legacy" class="flex-1 px-2 py-1 bg-green-600 text-white rounded text-[11px] hover:bg-green-700" title="Сделать активной"><i class="fas fa-star mr-1"></i>Сделать активной</button>'}
+      </div>
+    </div>`;
+  if (!maps.length) {
+    list.innerHTML = builtIn + '<p class="text-xs text-gray-500">Загруженных карт пока нет. Нажмите <i class="fas fa-upload"></i> — загрузите SVG.</p>';
+    return;
+  }
+  list.innerHTML = builtIn + maps.map((m) => {
+    const isActive = m.id === activeId;
+    const isOpen = currentMap?.id === m.id;
+    return `
+      <div class="border dark:border-gray-700 rounded p-2 mb-1.5 ${isOpen ? 'ring-2 ring-indigo-400' : ''}">
+        <div class="flex items-center gap-1.5">
+          <span class="font-semibold truncate flex-1">${escapeHtml(m.name)}</span>
+          ${isActive ? '<span class="text-[9px] px-1 py-0.5 rounded bg-green-600 text-white">активна</span>' : ''}
+        </div>
+        <div class="text-[10px] text-gray-500 mt-0.5">Настроено: ${m.configuredCount} из ${m.territoryCount} терр.</div>
+        <div class="flex gap-1 mt-1.5">
+          <button data-action="open" data-id="${m.id}" class="flex-1 px-2 py-1 bg-indigo-600 text-white rounded text-[11px] hover:bg-indigo-700"><i class="fas fa-pen mr-1"></i>Настроить</button>
+          <button data-action="activate" data-id="${m.id}" ${isActive ? 'disabled' : ''} class="px-2 py-1 bg-green-600 text-white rounded text-[11px] hover:bg-green-700 disabled:opacity-40" title="Сделать активной"><i class="fas fa-star"></i></button>
+          <button data-action="delete" data-id="${m.id}" class="px-2 py-1 bg-red-600 text-white rounded text-[11px] hover:bg-red-700" title="Удалить карту"><i class="fas fa-trash"></i></button>
+        </div>
+      </div>`;
+  }).join('');
+}
+
+async function handleMapsListClick(e) {
+  const btn = e.target.closest('[data-action]');
+  if (!btn) return;
+  const { action, id } = btn.dataset;
+  if (action === 'open') {
+    window.location.href = 'admin.html?map=' + encodeURIComponent(id);
+  } else if (action === 'activate') {
+    try {
+      await setActiveMapId(id);
+      toast('Вариант карты выбран для всех', 'success');
+      window.location.href = 'admin.html';
+    } catch (err) { toast('Ошибка: ' + err.message, 'error'); }
+  } else if (action === 'activate-legacy') {
+    try {
+      await setActiveMapId(null);
+      toast('Активна встроенная карта', 'success');
+      window.location.href = 'admin.html';
+    } catch (err) { toast('Ошибка: ' + err.message, 'error'); }
+  } else if (action === 'delete') {
+    if (!await customConfirm('Удалить загруженный вариант карты? Встроенная карта останется.')) return;
+    try {
+      await deleteMap(id);
+      if (currentMap?.id === id) { window.location.href = 'admin.html'; return; }
+      renderMapsList();
+      toast('Карта удалена', 'success');
+    } catch (err) { toast('Ошибка: ' + err.message, 'error'); }
+  }
+}
+
+/* ─── Встроенная карта → вариант «Season 3» (создаётся один раз) ─── */
+
+const SEASON3_ID = 'season3';
+
+async function ensureSeason3() {
+  try {
+    const maps = await listMaps();
+    const season3 = maps.filter((m) => m.name === 'Season 3');
+
+    // Дубли (например, из-за гонки при двойной загрузке) — оставить одну карту
+    if (season3.length > 1) {
+      const activeId = await getActiveMapId();
+      const keep = season3.find((m) => m.id === activeId) || season3[0];
+      for (const m of season3) if (m.id !== keep.id) await deleteMap(m.id);
+      toast('Удалён дубль карты «Season 3»', 'success');
+      return;
+    }
+    // Одна карта уже есть — ничего не делаем
+    if (season3.length === 1) return;
+
+    // Карты нет — создаём из встроенной map.svg. Фиксированный id гарантирует,
+    // что даже при повторном/одновременном запуске не появится дубль.
+    const existing = await getMap(SEASON3_ID);
+    if (existing) return;
+    const res = await fetch('assets/map.svg');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const raw = await res.text();
+    const { svgText, territoryIds } = normalizeMapSvg(raw);
+    const territories = legacyTerritories(territoryIds);
+    const id = await createMap({
+      id: SEASON3_ID,
+      name: 'Season 3',
+      svgText,
+      categories: defaultCategories(),
+      territories,
+    });
+    // Если активной была встроенная карта — теперь ей становится Season 3.
+    // Ссылка ?map= имеет приоритет над activeMapId, поэтому при открытии
+    // другой карты — Season 3 не активна и не включаем её автоматически.
+    const forced = new URLSearchParams(window.location.search).get('map');
+    const activeId = await getActiveMapId();
+    if (!forced && activeId === null) await setActiveMapId(id);
+    toast(`Создан вариант «Season 3»: территорий ${Object.keys(territories).length}`, 'success');
+  } catch (e) {
+    console.warn('[admin] Не удалось создать Season 3:', e);
+  }
+}
+
+/* ─── Загрузка SVG ─── */
+
+async function handleMapUpload(e) {
+  const input = e.target;
+  const file = input.files && input.files[0];
+  input.value = '';
+  if (!file) return;
+  if (!/\.svg$/i.test(file.name) && file.type !== 'image/svg+xml') {
+    return toast('Нужен файл формата SVG', 'error');
+  }
+  const name = await customPrompt('Название варианта карты:', file.name.replace(/\.svg$/i, ''));
+  if (name === null) return;
+  try {
+    const raw = await file.text();
+    const { svgText, territoryIds } = normalizeMapSvg(raw);
+    const id = await createMap({
+      name: name.trim() || file.name,
+      svgText,
+      categories: defaultCategories(),
+    });
+    toast(`Карта загружена: территорий ${territoryIds.length}`, 'success');
+    window.location.href = 'admin.html?map=' + encodeURIComponent(id);
+  } catch (err) {
+    console.error(err);
+    toast('Не удалось загрузить карту: ' + err.message, 'error');
+  }
+}
+
+/* ─── Категория и уровень выбранных территорий ─── */
+
+async function applyCategoryToSelected() {
+  if (!currentMap) return toast('Загрузите вариант карты, чтобы назначать категории', 'error');
+  const sel = getSelected();
+  if (!sel.length) return toast('Сначала выделите территории на карте', 'error');
+  const catId = document.getElementById('cat-select')?.value;
+  const level = parseInt(document.getElementById('level-select')?.value, 10) || 1;
+  const cat = workingCategories.find((c) => c.id === catId);
+  if (!cat) return toast('Выберите категорию', 'error');
+
+  sel.forEach((id) => { workingTerritories[id] = { cat: cat.id, level }; });
+  clearSelection();
+  await persistMapMeta();
+  toast(`Назначено: ${sel.length} → ${cat.name}, ${level} ур.`, 'success');
+}
+
+async function clearCategoryFromSelected() {
+  if (!currentMap) return toast('Загрузите вариант карты', 'error');
+  const sel = getSelected();
+  if (!sel.length) return toast('Сначала выделите территории на карте', 'error');
+  sel.forEach((id) => { delete workingTerritories[id]; });
+  clearSelection();
+  await persistMapMeta();
+  toast(`Категория снята: ${sel.length}`, 'success');
+}
+
+/** Убирает настройки территорий, чья категория была удалена. */
+function pruneTerritories() {
+  const ids = new Set(workingCategories.map((c) => c.id));
+  Object.keys(workingTerritories).forEach((id) => {
+    if (!workingTerritories[id]?.cat || !ids.has(workingTerritories[id].cat)) delete workingTerritories[id];
+  });
+}
+
+/** Сохраняет категории/территории открытого варианта карты в Firestore. */
+async function persistMapMeta() {
+  if (!currentMap) return;
+  pruneTerritories();
+  try {
+    await saveMap({
+      id: currentMap.id,
+      name: currentMap.name,
+      categories: workingCategories,
+      territories: workingTerritories,
+    });
+    refreshMapMeta({ categories: workingCategories, territories: workingTerritories });
+    renderCategorySelect();
+    renderMapInfo();
+    renderMapsList();
+  } catch (err) {
+    console.error(err);
+    toast('Ошибка сохранения настроек карты: ' + err.message, 'error');
+  }
+}
+
+/* ─── Модалка категорий и добычи ─── */
+
+function openCategoriesModal() {
+  if (!currentMap) return toast('Категории задаются для загруженного варианта карты — загрузите SVG', 'error');
+  renderCategoriesModal();
+  openModal('modal-categories');
+}
+
+/** Одна строка таблицы категории — уровень: название, добыча, вид бонуса и %. */
+function levelRowHtml(cat, lvl) {
+  const typeId = cat.bonusType?.[lvl] || '';
+  return `
+    <div class="level-row contents" data-level="${lvl}">
+      <span class="text-[10px] text-gray-500 text-center">${lvl}</span>
+      <input type="text" class="cat-level-name w-full border rounded p-1 text-xs dark:bg-gray-700 dark:border-gray-600"
+             value="${escapeHtml(cat.levelNames?.[lvl] || '')}" placeholder="${escapeHtml(cat.name)}">
+      <input type="number" min="0" class="cat-income w-full border rounded p-1 text-xs text-center dark:bg-gray-700 dark:border-gray-600"
+             value="${Number(cat.income?.[lvl] || 0)}" ${cat.noIncome ? 'disabled' : ''}>
+      <select class="cat-bonus-type w-full border rounded p-1 text-[10px] dark:bg-gray-700 dark:border-gray-600" title="Бонус территории на этом уровне">
+        <option value="" ${!typeId ? 'selected' : ''}>— бонуса нет —</option>
+        ${BONUS_TYPES.map((b) => `<option value="${b.id}" ${typeId === b.id ? 'selected' : ''} title="${escapeHtml(b.name)}">${escapeHtml(BONUS_SHORT[b.id] || b.name)}</option>`).join('')}
+      </select>
+      <input type="number" min="0" class="cat-bonus w-full border rounded p-1 text-xs text-center dark:bg-gray-700 dark:border-gray-600"
+             value="${Number(cat.bonus?.[lvl] || 0)}" ${typeId ? '' : 'disabled'} title="Бонус в процентах">
+    </div>`;
+}
+
+function renderCategoriesModal() {
+  const list = document.getElementById('categories-list');
+  const sub = document.getElementById('categories-subtitle');
+  if (sub) {
+    sub.textContent = `Вариант карты: «${currentMap?.name || '—'}». Уровней — до ${MAX_TERRITORY_LEVELS}. ` +
+      'У каждого уровня своё название территории, добыча ресурса и бонус (вид + %). Ресурс и бонус могут быть ' +
+      'вместе, по отдельности или отсутствовать. «Налог» отключает добычу ресурса (как у торгового поста).';
+  }
+  if (!list) return;
+  if (!workingCategories.length) {
+    list.innerHTML = '<p class="text-xs text-gray-500">Категорий нет — добавьте хотя бы одну.</p>';
+    return;
+  }
+  list.innerHTML = workingCategories.map((cat, i) => `
+    <div class="cat-card border dark:border-gray-700 rounded p-2" data-idx="${i}">
+      <div class="flex flex-wrap gap-1.5 items-center mb-1.5">
+        <span class="flex-1 min-w-[120px] text-xs font-semibold truncate" title="${escapeHtml(cat.name)}">${escapeHtml(cat.name)}</span>
+        <select data-field="icon" class="border rounded p-1.5 text-xs dark:bg-gray-700 dark:border-gray-600" title="Форма маркера на карте">
+          ${CATEGORY_ICONS.map((k) => `<option value="${k}" ${cat.icon === k ? 'selected' : ''}>${ICON_LABELS[k]}</option>`).join('')}
+        </select>
+        <input type="text" data-field="resourceName" value="${escapeHtml(cat.resourceName || '')}" placeholder="Ресурс"
+               class="w-24 border rounded p-1.5 text-xs dark:bg-gray-700 dark:border-gray-600">
+        <label class="flex items-center gap-1 text-[10px] cursor-pointer" title="Без добычи ресурса">
+          <input type="checkbox" data-field="noIncome" ${cat.noIncome ? 'checked' : ''}>налог
+        </label>
+        <button data-action="del-cat" data-del-idx="${i}" class="px-2 py-1 bg-red-600 text-white rounded text-xs hover:bg-red-700" title="Удалить категорию"><i class="fas fa-trash"></i></button>
+      </div>
+      <div class="grid grid-cols-[24px_minmax(0,1.4fr)_74px_minmax(0,1.2fr)_56px] gap-1 items-center">
+        <span class="text-[9px] text-gray-400 text-center">Ур.</span>
+        <span class="text-[9px] text-gray-400">Название</span>
+        <span class="text-[9px] text-gray-400 text-center">Добыча</span>
+        <span class="text-[9px] text-gray-400">Бонус</span>
+        <span class="text-[9px] text-gray-400 text-center">%</span>
+        ${Array.from({ length: MAX_TERRITORY_LEVELS }, (_, k) => levelRowHtml(cat, k + 1)).join('')}
+      </div>
+    </div>`).join('');
+
+  // Вид бонуса включает/выключает поле процентов в своей строке
+  list.querySelectorAll('.cat-bonus-type').forEach((sel) => {
+    sel.addEventListener('change', () => {
+      const row = sel.closest('.level-row');
+      const bInput = row?.querySelector('.cat-bonus');
+      if (bInput) bInput.disabled = !sel.value;
+    });
+  });
+  // Галочка «налог» выключает поля добычи у всей категории
+  list.querySelectorAll('[data-field="noIncome"]').forEach((cb) => {
+    cb.addEventListener('change', () => {
+      const card = cb.closest('.cat-card');
+      card?.querySelectorAll('.cat-income').forEach((inp) => { inp.disabled = cb.checked; });
+    });
+  });
+}
+
+/** Забирает значения формы в workingCategories. */
+function readCategoriesModal() {
+  const list = document.getElementById('categories-list');
+  if (!list) return;
+  list.querySelectorAll('.cat-card').forEach((card) => {
+    const cat = workingCategories[parseInt(card.dataset.idx, 10)];
+    if (!cat) return;
+    cat.icon = card.querySelector('[data-field="icon"]')?.value || cat.icon;
+    cat.resourceName = (card.querySelector('[data-field="resourceName"]')?.value || '').trim();
+    cat.noIncome = !!card.querySelector('[data-field="noIncome"]')?.checked;
+
+    const income = {}, bonus = {}, bonusType = {}, levelNames = {};
+    card.querySelectorAll('.level-row').forEach((row) => {
+      const lvl = parseInt(row.dataset.level, 10);
+      const inc = parseInt(row.querySelector('.cat-income')?.value, 10);
+      income[lvl] = Number.isFinite(inc) && inc >= 0 ? inc : 0;
+      const b = parseInt(row.querySelector('.cat-bonus')?.value, 10);
+      bonus[lvl] = Number.isFinite(b) && b >= 0 ? b : 0;
+      const type = row.querySelector('.cat-bonus-type')?.value || '';
+      if (type) bonusType[lvl] = type;
+      const name = (row.querySelector('.cat-level-name')?.value || '').trim();
+      if (name) levelNames[lvl] = name;
+    });
+    cat.income = income;
+    cat.bonus = bonus;
+    cat.bonusType = bonusType;
+    cat.levelNames = levelNames;
+  });
+}
+
+async function addCategoryRow() {
+  if (!currentMap) return toast('Загрузите вариант карты', 'error');
+  readCategoriesModal();
+  const name = await customPrompt('Название новой категории:', '');
+  if (!name || !name.trim()) return;
+  workingCategories.push({
+    id: makeCategoryId(name.trim()),
+    name: name.trim(),
+    icon: 'city',
+    resourceName: '',
+    noIncome: false,
+    income: emptyIncome(),
+    bonusType: {},
+    bonus: emptyBonus(),
+    levelNames: {},
+  });
+  renderCategoriesModal();
+}
+
+async function saveCategoriesFromModal() {
+  if (!currentMap) return;
+  readCategoriesModal();
+  if (!workingCategories.length) return toast('Нужна хотя бы одна категория', 'error');
+  workingCategories = sanitizeCategories(workingCategories);
+  await persistMapMeta();
+  closeModal('modal-categories');
+  renderCategoriesModal();
+  toast('Категории и добыча сохранены', 'success');
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   СОЮЗЫ
+   ═══════════════════════════════════════════════════════════════ */
+
+function renderAlliances() {
+  renderAlliancesRanking('alliances-ranking', workingAlliances, {
+    layout: 'row',
+    emptyText: 'Нет союзов. Нажмите «+».',
+    stats: computeAllianceStats(workingAssignments),
+    incomes: computeAllianceIncomes(workingAssignments),
+    bonuses: computeAllianceBonuses(workingAssignments),
+    onMoveRank: moveRank,
+    onEdit: editAlliance,
+    onDelete: deleteAlliance,
+  });
 }
 
 function moveRank(id, dir) {
-  const idx = workingAlliances.findIndex(a => a.id === id);
+  const idx = workingAlliances.findIndex((a) => a.id === id);
   if (idx < 0) return;
   const newIdx = idx + dir;
   if (newIdx < 0 || newIdx >= workingAlliances.length) return;
   [workingAlliances[idx], workingAlliances[newIdx]] = [workingAlliances[newIdx], workingAlliances[idx]];
-  workingAlliances.forEach((a, i) => a.rank = i + 1);
+  renumberRanks(workingAlliances);
   hasUnsavedChanges = true;
-  renderAlliances();
-  renderAllianceSelect();
+  renderAll();
 }
 
 function initAllianceModal() {
-  document.getElementById('btn-add-alliance').addEventListener('click', (e) => {
+  on('btn-add-alliance', 'click', (e) => {
     e.stopPropagation();
-    document.getElementById('modal-alliance').classList.remove('hidden');
-    document.getElementById('al-tag').value = '';
-    document.getElementById('al-name').value = '';
-    const usedColors = workingAlliances.map(a => a.color);
-    document.getElementById('al-color').value = pickUniqueColor(usedColors);
+    openModal('modal-alliance');
+    const tag = document.getElementById('al-tag');
+    const name = document.getElementById('al-name');
+    if (tag) tag.value = '';
+    if (name) name.value = '';
+    const color = document.getElementById('al-color');
+    if (color) color.value = pickUniqueColor(workingAlliances.map((a) => a.color));
   });
-  document.getElementById('btn-close-alliance').addEventListener('click', () => document.getElementById('modal-alliance').classList.add('hidden'));
-  document.getElementById('btn-save-alliance').addEventListener('click', saveNewAlliance);
+  on('btn-close-alliance', 'click', () => closeModal('modal-alliance'));
+  on('btn-save-alliance', 'click', saveNewAlliance);
 }
 
 function saveNewAlliance() {
-  const tag = document.getElementById('al-tag').value.trim().toUpperCase();
+  const rawTag = document.getElementById('al-tag').value.trim().toUpperCase();
   const name = document.getElementById('al-name').value.trim();
   let color = document.getElementById('al-color').value;
-  if (!/^[A-ZА-ЯЁ0-9]{3}$/.test(tag)) return toast('Тег — ровно 3 символа', 'error');
-  if (workingAlliances.some(a => a.tag === tag)) return toast('Тег уже используется', 'error');
 
-  const usedColors = workingAlliances.map(a => a.color);
-  if (!color || color === '#000000') color = pickUniqueColor(usedColors);
+  const check = validateTag(rawTag, workingAlliances);
+  if (!check.ok) return toast(check.error, 'error');
 
-  const id = 'al_' + Date.now() + '_' + Math.random().toString(36).substr(2, 6);
-  workingAlliances.push({ id, tag, name, color, rank: workingAlliances.length + 1 });
+  if (!color || color === '#000000') color = pickUniqueColor(workingAlliances.map((a) => a.color));
+
+  workingAlliances.push({
+    id: createAllianceId(),
+    tag: check.tag,
+    name,
+    color,
+    rank: workingAlliances.length + 1,
+  });
   hasUnsavedChanges = true;
-  document.getElementById('modal-alliance').classList.add('hidden');
-  renderAlliances();
-  renderAllianceSelect();
+  closeModal('modal-alliance');
+  renderAll();
   toast('Союз добавлен. Не забудьте «Сохранить карту»', 'success');
 }
 
 async function editAlliance(id) {
-  const a = workingAlliances.find(x => x.id === id);
+  const a = workingAlliances.find((x) => x.id === id);
   if (!a) return;
-  const tag = await customPrompt('Новый тег (3 символа):', a.tag);
-  if (!tag) return;
-  const t = tag.trim().toUpperCase();
-  if (!/^[A-ZА-ЯЁ0-9]{3}$/.test(t)) return toast('Тег — ровно 3 символа', 'error');
-  const name = await customPrompt('Название:', a.name || '');
-  a.tag = t;
-  a.name = name ?? a.name;
+
+  const tagAnswer = await customPrompt('Новый тег (3 символа):', a.tag);
+  if (tagAnswer === null) return;
+  const check = validateTag(tagAnswer, workingAlliances, id);
+  if (!check.ok) return toast(check.error, 'error');
+
+  const nameAnswer = await customPrompt('Название:', a.name || '');
+  a.tag = check.tag;
+  a.name = nameAnswer ?? a.name;
   hasUnsavedChanges = true;
-  renderAlliances();
-  renderAllianceSelect();
+  renderAll();
 }
 
 async function deleteAlliance(id) {
   if (!await customConfirm('Удалить союз? Все его территории освободятся.')) return;
-  workingAlliances = workingAlliances.filter(a => a.id !== id);
-  workingAlliances.forEach((a, i) => a.rank = i + 1);
-  Object.keys(workingAssignments).forEach(k => {
+  workingAlliances = workingAlliances.filter((a) => a.id !== id);
+  renumberRanks(workingAlliances);
+  Object.keys(workingAssignments).forEach((k) => {
     if (workingAssignments[k] === id) delete workingAssignments[k];
   });
   if (selectedAllianceId === id) selectedAllianceId = null;
   hasUnsavedChanges = true;
   applyWorking();
-  renderAlliances();
-  renderAllianceSelect();
+  renderAll();
 }
 
-/* ═══ УПРАВЛЕНИЕ КАРТОЙ ═══ */
+function shuffleColors() {
+  if (!workingAlliances.length) return toast('Нет союзов', 'error');
+  shuffleAllianceColors(workingAlliances);
+  hasUnsavedChanges = true;
+  applyWorking();
+  renderAll();
+  toast('Цвета переназначены', 'success');
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   УПРАВЛЕНИЕ КАРТОЙ (основная панель)
+   ═══════════════════════════════════════════════════════════════ */
+
 function initMapDataControls() {
-  document.querySelectorAll('input[name="edit-mode"]').forEach(r => {
-    r.addEventListener('change', e => {
-      mode = e.target.value;
-      clearSelection();
-    });
+  document.querySelectorAll('input[name="edit-mode"]').forEach((r) => {
+    r.addEventListener('change', (e) => setEditMode(e.target.value));
   });
 
-  document.getElementById('alliance-select').addEventListener('change', e => {
+  on('alliance-select', 'change', (e) => {
     selectedAllianceId = e.target.value || null;
-    if (mode === 'territory-to-alliance' && selectedAllianceId) {
-      applyAllianceToSelected(true);
-    }
+    if (mode === MODES.territoryToAlliance && selectedAllianceId) applyAllianceToSelected(true);
   });
-  document.getElementById('btn-apply-alliance').addEventListener('click', () => applyAllianceToSelected(false));
+  on('btn-apply-alliance', 'click', () => applyAllianceToSelected(false));
 
-  document.getElementById('btn-select-all').addEventListener('click', () => {
-    const count = selectAllFiltered();
-    toast(`Выбрано: ${count}`, 'success');
+  on('btn-select-all', 'click', () => {
+    toast(`Выбрано: ${selectAllFiltered()}`, 'success');
     updateSlidersFromSelection();
   });
-
-  document.getElementById('btn-clear-selection').addEventListener('click', () => {
+  on('btn-clear-selection', 'click', () => {
     clearSelection();
     toast('Выбор сброшен', 'success');
   });
 
-  document.getElementById('btn-clear-territories').addEventListener('click', async () => {
+  on('btn-clear-territories', 'click', async () => {
     if (!await customConfirm('Очистить ВСЕ назначения территорий?')) return;
     workingAssignments = {};
     clearSelection();
@@ -410,99 +917,132 @@ function initMapDataControls() {
     toast('Назначения очищены', 'success');
   });
 
-  document.getElementById('btn-save-map').addEventListener('click', saveMapData);
-
-  document.getElementById('btn-shuffle-colors').addEventListener('click', async () => {
-    if (!workingAlliances.length) return toast('Нет союзов', 'error');
+  on('btn-save-map', 'click', saveMapData);
+  on('btn-shuffle-colors', 'click', async () => {
     if (!await customConfirm('Переназначить случайные цвета всем союзам?')) return;
-
-    const used = [];
-    workingAlliances.forEach(a => {
-      a.color = pickUniqueColor(used);
-      used.push(a.color);
-    });
-    hasUnsavedChanges = true;
-    applyWorking();
-    renderAlliances();
-    renderAllianceSelect();
-    toast('Цвета переназначены', 'success');
+    shuffleColors();
   });
 }
 
-/* ═══ ПОДПИСИ ═══ */
-function initLabelControls() {
-  const DEFAULT = { dx: 0, dy: 0, rotation: 0, scale: 1 };
+/* ═══════════════════════════════════════════════════════════════
+   ПОДПИСИ (основная панель)
+   ═══════════════════════════════════════════════════════════════ */
 
+function initLabelControls() {
   const applyToSelected = (mutator) => {
-    const ids = getSelected();
-    if (!ids.length) return toast('Сначала выберите территории', 'error');
-    const settings = getLabelSettings();
-    ids.forEach(id => {
-      const cur = settings[id] || { ...DEFAULT };
-      settings[id] = mutator({ ...cur });
-    });
-    setLabelSettings(settings);
+    const patched = patchSelectedLabels(mutator);
+    if (!patched) return toast('Сначала выберите территории', 'error');
+    setLabelSettings(patched.settings);
   };
 
-  document.getElementById('lbl-dx').addEventListener('input', e => {
-    applyToSelected(c => ({ ...c, dx: parseFloat(e.target.value) }));
-  });
-  document.getElementById('lbl-dy').addEventListener('input', e => {
-    applyToSelected(c => ({ ...c, dy: parseFloat(e.target.value) }));
-  });
-  document.getElementById('lbl-rot').addEventListener('input', e => {
-    applyToSelected(c => ({ ...c, rotation: parseFloat(e.target.value) }));
-  });
-  document.getElementById('lbl-scale').addEventListener('input', e => {
-    applyToSelected(c => ({ ...c, scale: parseFloat(e.target.value) }));
+  const sliders = [
+    { id: 'lbl-dx', key: 'dx' },
+    { id: 'lbl-dy', key: 'dy' },
+    { id: 'lbl-rot', key: 'rotation' },
+    { id: 'lbl-scale', key: 'scale' },
+  ];
+  sliders.forEach(({ id, key }) => {
+    on(id, 'input', (e) => applyToSelected((c) => ({ ...c, [key]: parseFloat(e.target.value) })));
   });
 
-  document.getElementById('lbl-global-scale').addEventListener('input', e => {
+  on('lbl-global-scale', 'input', (e) => {
     const value = parseFloat(e.target.value);
-    const ids = getAllTerritoryIds();
     const settings = getLabelSettings();
-    ids.forEach(id => {
-      const cur = settings[id] || { ...DEFAULT };
-      settings[id] = { ...cur, scale: value };
+    getAllTerritoryIds().forEach((id) => {
+      settings[id] = { ...(settings[id] || DEFAULT_LABEL_CFG), scale: value };
     });
     setLabelSettings(settings);
   });
 
-  document.getElementById('btn-reset-selected').addEventListener('click', async () => {
+  on('btn-reset-selected', 'click', async () => {
     const ids = getSelected();
     if (!ids.length) return toast('Выберите территории', 'error');
-    const updates = {};
-    ids.forEach(id => updates[id] = { ...DEFAULT });
+    const updates = resetLabelCfg({}, ids);
     await saveLabelSettings(updates, true);
+    updateSlidersFromSelection();
     toast('Сброшено у выбранных', 'success');
   });
 
-  document.getElementById('btn-reset-all').addEventListener('click', async () => {
+  on('btn-reset-all', 'click', async () => {
     if (!await customConfirm('Сбросить все настройки подписей?')) return;
-    const all = {};
-    getAllTerritoryIds().forEach(id => all[id] = { ...DEFAULT });
+    const all = resetLabelCfg({}, getAllTerritoryIds());
     await saveLabelSettings(all, true);
+    updateSlidersFromSelection();
     toast('Сброшено у всех', 'success');
   });
 
-  document.getElementById('btn-save-labels').addEventListener('click', async () => {
+  on('btn-save-labels', 'click', async () => {
     await saveLabelSettings(getLabelSettings());
     toast('Настройки подписей сохранены', 'success');
   });
+
+  on('chk-edit-labels-mode', 'change', (e) => setLabelEditMode(e.target.checked));
+
+  on('chk-drag-drop', 'change', (e) => {
+    if (!enableDragDrop(e.target.checked)) {
+      e.target.checked = false;
+      return;
+    }
+    toast(e.target.checked ? 'Перетаскивание включено. Зажмите выделенную территорию.' : 'Перетаскивание выключено', 'info');
+  });
+
+  // ⭐ Исправлено: раньше обработчик был пустым, чекбокс не действовал
+  on('chk-multi-select', 'change', (e) => { isMultiSelect = e.target.checked; });
+
+  on('btn-label-select-all', 'click', () => {
+    if (!labelEditMode) return toast('Включите режим надписей', 'error');
+    toast(`Выбрано: ${selectAllFiltered()}`, 'success');
+    updateSlidersFromSelection();
+  });
+  on('btn-label-clear-selection', 'click', () => {
+    clearSelection();
+    toast('Выбор сброшен', 'success');
+    updateSlidersFromSelection();
+  });
 }
 
+/** Включает/выключает перетаскивание; false — если режим надписей не активен. */
+function enableDragDrop(val) {
+  if (val && !labelEditMode) {
+    toast('Сначала включите «Режим редактирования надписей»', 'info');
+    return false;
+  }
+  setDragMode(val);
+  const fsDD = document.getElementById('fs-chk-drag-drop');
+  if (fsDD) fsDD.checked = val;
+  document.getElementById('fullscreen-edit-panel')?.applyTouchpadState?.();
+  return true;
+}
+
+/** Единая точка синхронизации слайдеров обеих панелей. */
 function updateSlidersFromSelection() {
-  const ids = getSelected();
-  if (ids.length === 0) return;
-  const s = getLabelSettings();
-  const cfg = s[ids[0]] || {};
-  document.getElementById('lbl-dx').value = cfg.dx || 0;
-  document.getElementById('lbl-dy').value = cfg.dy || 0;
-  document.getElementById('lbl-rot').value = cfg.rotation || 0;
-  document.getElementById('lbl-scale').value = cfg.scale || 1;
+  syncLabelSliders({ panelId: 'label-selection-controls' });
+  syncCategorySelects();
+}
+window.updateSlidersFromSelection = updateSlidersFromSelection;
+
+/** Переключает режим подписей из любого источника (главная или FS-панель). */
+function setLabelEditMode(val) {
+  labelEditMode = val;
+  setLabelEditModeCore(val);
+
+  ['chk-edit-labels-mode', 'fs-chk-edit-labels'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.checked = val;
+  });
+  setControlsEnabled(document.getElementById('label-selection-controls'), val);
+  document.getElementById('fullscreen-edit-panel')?.refreshLabelsMode?.(val);
+
+  if (!val) enableDragDrop(false);
+  clearSelection();
+  updateSlidersFromSelection();
+  toast(val ? 'Режим надписей включен. Выделяйте территории.' : 'Режим надписей выключен', 'info');
 }
 
-/* ═══ ТУЛБАР ═══ */
+/* ═══════════════════════════════════════════════════════════════
+   ТУЛБАР
+   ═══════════════════════════════════════════════════════════════ */
+
 function initToolbar() {
   setupLabelsToggle('btn-toggle-labels');
   setupUnassignedIconsToggle('btn-toggle-icons');
@@ -510,13 +1050,9 @@ function initToolbar() {
   const btnHidden = document.getElementById('btn-toggle-hidden');
   const updateBtnHidden = () => {
     if (!btnHidden) return;
-    if (isHiddenLabelsVisible()) {
-      btnHidden.className = 'px-3 py-1 bg-orange-600 text-white rounded text-sm';
-      btnHidden.innerHTML = '<i class="fas fa-eye mr-1"></i>Скрытый текст вкл';
-    } else {
-      btnHidden.className = 'px-3 py-1 bg-gray-200 dark:bg-gray-700 rounded text-sm';
-      btnHidden.innerHTML = '<i class="fas fa-eye-slash mr-1"></i>Скрытый текст';
-    }
+    const active = isHiddenLabelsVisible();
+    paintToolButton(btnHidden, active, { kind: 'hidden' });
+    btnHidden.innerHTML = (active ? ICONS.eye : ICONS.eyeSlash) + 'Скрытый текст' + (active ? ' вкл' : '');
   };
 
   if (btnHidden) {
@@ -527,13 +1063,99 @@ function initToolbar() {
     updateBtnHidden();
   }
 
-  document.getElementById('btn-download').addEventListener('click', () => document.getElementById('modal-download').classList.remove('hidden'));
-  document.getElementById('modal-download').addEventListener('click', (e) => {
+  on('btn-download', 'click', () => openModal('modal-download'));
+  on('modal-download', 'click', (e) => {
     const btn = e.target.closest('[data-download]');
     if (!btn) return;
-    const [theme, mode] = btn.dataset.download.split('-');
-    document.getElementById('modal-download').classList.add('hidden');
-    exportMapPNG(mode === 'labels', theme);
+    const [theme, kind] = btn.dataset.download.split('-');
+    closeModal('modal-download');
+    exportMapPNG(kind === 'labels', theme);
   });
-  document.getElementById('btn-close-download').addEventListener('click', () => document.getElementById('modal-download').classList.add('hidden'));
+  on('btn-close-download', 'click', () => closeModal('modal-download'));
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   ПОЛНОЭКРАННАЯ ПАНЕЛЬ — единая реализация из fs-panel.js
+   ═══════════════════════════════════════════════════════════════ */
+
+function initFsPanel() {
+  createFsPanel({
+    containerId: 'map-container',
+    features: { dragDrop: true, limits: false },
+    isVisible: () => ({ labels: isLabelsVisible(), icons: isUnassignedIconsVisible() }),
+    isEditMode: () => isMapEditMode(),
+    onSetEditMode: (val) => {
+      setMapEditMode(val);
+      if (!val) clearSelection();
+      return true;
+    },
+
+    onSetMode: (m) => {
+      if (labelEditMode) {
+        toast('Выключите режим надписей', 'error');
+        syncFsMode(mode);
+        return;
+      }
+      mode = m;
+      syncFsMode(m);
+      clearSelection();
+    },
+    onSetAlliance: (id) => {
+      selectedAllianceId = id;
+      const main = document.getElementById('alliance-select');
+      if (main) main.value = id || '';
+      if (mode === MODES.territoryToAlliance && id) applyAllianceToSelected(true);
+    },
+    onApplyAlliance: () => applyAllianceToSelected(false),
+    onSetAdjacency: (val) => syncFsAdjacency(val),
+    onSelectAll: () => selectAllFiltered(),
+    onClearSelection: () => clearSelection(),
+    onClearSelected: () => {
+      const sel = getSelected();
+      if (!sel.length) return toast('Ничего не выбрано', 'error');
+      sel.forEach((id) => delete workingAssignments[id]);
+      clearSelection();
+      hasUnsavedChanges = true;
+      applyWorking();
+      renderAlliances();
+      toast('Очищено выбранное', 'success');
+    },
+    onClearAll: async () => {
+      if (!await customConfirm('Очистить все назначения?')) return;
+      workingAssignments = {};
+      clearSelection();
+      hasUnsavedChanges = true;
+      applyWorking();
+      renderAlliances();
+      toast('Очищено всё', 'success');
+    },
+    onShuffleColors: async () => {
+      if (!workingAlliances.length) return toast('Нет союзов', 'error');
+      shuffleColors();
+    },
+    onSetEditLabels: (val) => setLabelEditMode(val),
+    onSetHiddenLabels: (val) => {
+      // Как кнопка «Скрытый текст» на тулбаре: в режиме надписей показываем всё
+      if (val && !isHiddenLabelsVisible()) document.getElementById('btn-toggle-hidden')?.click();
+    },
+    onSetDragDrop: (val) => enableDragDrop(val),
+    onPatchLabels: (mutator) => {
+      const patched = patchSelectedLabels(mutator);
+      if (patched) setLabelSettings(patched.settings);
+    },
+    onResetLabels: async (ids) => {
+      await saveLabelSettings(resetLabelCfg(getLabelSettings(), ids));
+    },
+    onSaveLabels: async () => { await saveLabelSettings(getLabelSettings()); },
+    onSyncSliders: () => updateSlidersFromSelection(),
+    isLabelEditMode: () => labelEditMode,
+  });
+
+  // Панель создаётся скрытой — синхронизируем текущий режим
+  syncFsMode(mode);
+
+  // map-core дергает этот хук при клике по кнопкам тулбара, чтобы FS-панель
+  // перекрасила свои переключатели «Подписи»/«Иконки» в актуальное состояние.
+  window.updateFsVisualToggles = () =>
+    document.getElementById('fullscreen-edit-panel')?.refreshVisualToggles?.();
 }

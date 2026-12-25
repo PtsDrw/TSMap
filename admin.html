@@ -26,7 +26,7 @@
 
   <div class="sticky top-[52px] z-20 bg-gray-100 dark:bg-gray-900 pb-2
               lg:static lg:flex-1 lg:min-h-0 lg:flex lg:flex-col lg:pb-0">
-        <div class="flex justify-end gap-2 mb-1 flex-wrap">
+    <div class="flex justify-end gap-2 mb-1 flex-wrap">
       <button id="btn-toggle-labels" class="px-3 py-1 bg-gray-200 dark:bg-gray-700 rounded text-sm"><i class="fas fa-eye mr-1"></i>Подписи вкл</button>
       <button id="btn-toggle-icons" class="px-3 py-1 bg-gray-200 dark:bg-gray-700 rounded text-sm"><i class="fas fa-layer-group mr-1"></i>Иконки выкл</button>
       <button id="btn-toggle-hidden" class="px-3 py-1 bg-gray-200 dark:bg-gray-700 rounded text-sm"><i class="fas fa-eye-slash mr-1"></i>Скрытый текст</button>
@@ -36,6 +36,25 @@
   </div>
 
   <aside class="lg:w-[420px] lg:min-h-0 lg:overflow-y-auto lg:h-full lg:pr-1 space-y-3 mt-2 lg:mt-0">
+
+    <!-- Варианты карт (загружает только гл. администратор) -->
+    <details class="bg-white dark:bg-gray-800 rounded-lg shadow overflow-hidden" open>
+      <summary class="p-3 cursor-pointer font-semibold flex items-center justify-between">
+        <span><i class="fas fa-map mr-2 text-indigo-500"></i>Варианты карт</span>
+        <button id="btn-upload-map" class="px-2 py-1 bg-indigo-600 text-white rounded text-xs hover:bg-indigo-700"
+                onclick="event.stopPropagation()" title="Загрузить SVG карту">
+          <i class="fas fa-upload"></i>
+        </button>
+      </summary>
+      <div class="px-3 pb-3 space-y-2">
+        <input type="file" id="input-map-svg" accept=".svg,image/svg+xml" class="hidden">
+        <div id="current-map-info" class="text-xs text-gray-500 leading-tight"></div>
+        <div id="maps-list"></div>
+        <button id="btn-manage-categories" class="w-full px-3 py-2 bg-indigo-600 text-white rounded text-sm hover:bg-indigo-700">
+          <i class="fas fa-tags mr-1"></i>Категории, ресурсы и бонусы
+        </button>
+      </div>
+    </details>
 
     <!-- Ключи доступа (details — есть список) -->
     <details class="bg-white dark:bg-gray-800 rounded-lg shadow overflow-hidden" open>
@@ -47,7 +66,6 @@
       </summary>
       <div id="keys-list" class="px-3 pb-3"></div>
     </details>
-
     <!-- Союзы (details — есть список союзов) -->
     <details class="bg-white dark:bg-gray-800 rounded-lg shadow overflow-hidden" open>
       <summary class="p-3 cursor-pointer font-semibold flex items-center justify-between">
@@ -100,6 +118,20 @@
         <div class="pt-1">
           <button id="btn-clear-territories" class="w-full px-2 py-1 bg-red-600 text-white rounded text-xs hover:bg-red-700"><i class="fas fa-trash mr-1"></i>Очистить все назначения</button>
         </div>
+
+        <!-- Категория и уровень территорий (настройка загруженной карты) -->
+        <div id="territory-category-block" class="pt-2 mt-1 border-t dark:border-gray-700">
+          <div class="text-xs font-semibold mb-1"><i class="fas fa-tag mr-1 text-indigo-500"></i>Категория и уровень:</div>
+          <div class="grid grid-cols-2 gap-1">
+            <select id="cat-select" class="border rounded p-1.5 dark:bg-gray-700 dark:border-gray-600 text-xs"></select>
+            <select id="level-select" class="border rounded p-1.5 dark:bg-gray-700 dark:border-gray-600 text-xs"></select>
+          </div>
+          <div class="grid grid-cols-2 gap-1 pt-1">
+            <button id="btn-apply-category" class="px-2 py-1 bg-indigo-600 text-white rounded text-xs hover:bg-indigo-700"><i class="fas fa-check mr-1"></i>Применить</button>
+            <button id="btn-clear-category" class="px-2 py-1 bg-gray-600 text-white rounded text-xs hover:bg-gray-700"><i class="fas fa-eraser mr-1"></i>Снять</button>
+          </div>
+          <div id="category-hint" class="text-[10px] text-gray-500 mt-1 leading-tight"></div>
+        </div>
       </div>
     </details>
 
@@ -109,7 +141,27 @@
         <i class="fas fa-font mr-2 text-purple-500"></i>Подписи
       </summary>
       <div class="px-3 pb-3 space-y-3">
+        <!-- Режим редактирования надписей -->
+        <div class="flex flex-col gap-2 p-2 bg-purple-50 dark:bg-purple-900/30 rounded border border-purple-200 dark:border-purple-800 mb-2">
+          <label class="flex items-center text-xs font-bold cursor-pointer text-purple-600 dark:text-purple-400">
+            <input type="checkbox" id="chk-edit-labels-mode" class="mr-2 w-4 h-4">
+            Режим редактирования надписей
+          </label>
+          <label class="flex items-center text-xs font-semibold cursor-pointer text-blue-600 dark:text-blue-400">
+            <input type="checkbox" id="chk-drag-drop" class="mr-2">
+            Перетаскивание (Drag & Drop)
+          </label>
+          <label class="flex items-center text-xs font-semibold cursor-pointer text-gray-700 dark:text-gray-300">
+            <input type="checkbox" id="chk-multi-select" class="mr-2" checked>
+            Множественный выбор
+          </label>
+        </div>
 
+        <!-- Кнопки выбора для подписей -->
+        <div id="label-selection-controls" class="grid grid-cols-2 gap-1 mb-2 opacity-50 pointer-events-none">
+          <button id="btn-label-select-all" class="px-2 py-1 bg-blue-600 text-white rounded text-xs hover:bg-blue-700">Выбрать все</button>
+          <button id="btn-label-clear-selection" class="px-2 py-1 bg-gray-600 text-white rounded text-xs hover:bg-gray-700">Снять</button>
+        </div>
         <div class="border dark:border-gray-700 rounded p-2">
           <label class="block text-xs font-semibold mb-1"><i class="fas fa-globe mr-1 text-blue-500"></i>Глобальный масштаб</label>
           <input type="range" id="lbl-global-scale" min="0.3" max="3" step="0.1" value="1" class="w-full">
@@ -169,6 +221,21 @@
     <input type="color" id="al-color" class="w-full h-10 mb-4">
     <button id="btn-save-alliance" class="w-full bg-green-600 text-white py-2 rounded hover:bg-green-700 mb-2">Сохранить</button>
     <button id="btn-close-alliance" class="w-full text-sm text-gray-500 hover:underline">Отмена</button>
+  </div>
+</div>
+
+<div id="modal-categories" class="fixed inset-0 bg-black/60 flex items-center justify-center hidden z-50 p-4">
+  <div class="bg-white dark:bg-gray-800 p-4 rounded-lg shadow-xl w-full max-w-3xl max-h-[90vh] overflow-y-auto">
+    <div class="flex justify-between items-center mb-2">
+      <h3 class="text-xl font-bold"><i class="fas fa-tags mr-2 text-indigo-500"></i>Категории, ресурсы и бонусы</h3>
+      <button id="btn-close-categories" class="text-gray-500 hover:text-gray-700 dark:hover:text-gray-300"><i class="fas fa-times text-xl"></i></button>
+    </div>
+    <p id="categories-subtitle" class="text-xs text-gray-500 mb-3 leading-tight"></p>
+    <div id="categories-list" class="space-y-2"></div>
+    <div class="flex flex-wrap gap-2 mt-3">
+      <button id="btn-add-category" class="flex-1 min-w-[140px] bg-gray-600 text-white py-2 rounded hover:bg-gray-700 text-sm"><i class="fas fa-plus mr-1"></i>Добавить категорию</button>
+      <button id="btn-save-categories" class="flex-1 min-w-[140px] bg-green-600 text-white py-2 rounded hover:bg-green-700 text-sm"><i class="fas fa-save mr-1"></i>Сохранить категории</button>
+    </div>
   </div>
 </div>
 
