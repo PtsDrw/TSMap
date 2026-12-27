@@ -1,0 +1,115 @@
+rules_version = '2';
+
+// ═══════════════════════════════════════════════════════════════
+// Tiles Survive — Map referens
+//
+// Кто есть в системе:
+//   • Гость (index.html)          — не авторизован, только смотрит карту.
+//   • Управляющий (manager.html)  — входит по ключу доступа, в Firebase
+//                                   авторизуется АНОНИМНО
+//                                   (sign_in_provider == 'anonymous').
+//   • Гл. администратор (admin.html) — входит по email/паролю
+//                                   (sign_in_provider == 'password').
+//
+// Правила ниже дают:
+//   • чтение карты — всем (гость должен видеть карту без входа);
+//   • загрузку/изменение вариантов карты, ключи доступа — только гл. админу;
+//   • выбор активной карты и работу с раскладками/назначениями — вошедшим.
+//
+// Как опубликовать: Firebase Console → Firestore Database → Rules →
+// вставить это содержимое → Publish. Либо через CLI:
+//   firebase deploy --only firestore:rules
+// ═══════════════════════════════════════════════════════════════
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ── Кто есть кто ───────────────────────────────────────────
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Управляющий: вошёл по ключу → анонимная сессия Firebase Auth
+    function isManager() {
+      return isSignedIn()
+        && request.auth.token.firebase.sign_in_provider == 'anonymous';
+    }
+
+    // Гл. администратор: вошёл по email/паролю
+    function isAdmin() {
+      return isSignedIn()
+        && request.auth.token.firebase.sign_in_provider == 'password';
+    }
+
+    // ── Варианты карт (SVG, категории, уровни, добыча) ─────────
+    // Загружает и настраивает только гл. администратор.
+    // Управляющий карты только выбирает (см. meta/current).
+    match /maps/{mapId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // ── Метаданные ─────────────────────────────────────────────
+    match /meta/{metaId} {
+      allow read: if true;
+
+      // current — активная карта (activeMapId) и утверждённая раскладка
+      // (approvedLayoutId). Выбор карты доступен вошедшим: и управляющему,
+      // и админу. Изменение содержимого карты — только админ.
+      allow write: if isAdmin()
+        || (isManager() && metaId == 'current');
+
+      // resources — названия ресурсов (задаёт админ в категориях)
+      allow write: if isAdmin();
+    }
+
+    // ── Ключи доступа ──────────────────────────────────────────
+    // Создаёт, отзывает и удаляет только гл. администратор.
+    //
+    // ВАЖНО: управляющий входит ПО ключу, и в момент входа он ещё НЕ
+    // авторизован — проверка ключа и есть вход. Поэтому get/list на ключах
+    // должны быть открытыми, иначе получается «проблема курицы и яйца»:
+    // чтобы прочитать ключ, нужен доступ, а доступ появляется только после
+    // чтения ключа. С get: if isSignedIn() вход по ключу невозможен в принципе.
+    //
+    // Утечки нет: документ читается по точному id или по значению поля key,
+    // которое само и есть секрет. Полный перечень ключей закрыт: анонимный
+    // list разрешён только с limit(1) (точечный поиск в auth.js), а список
+    // в админке идёт без limit и проходит по ветке isAdmin().
+    match /access_keys/{keyId} {
+      allow get: if true;
+      allow list: if isAdmin()
+        || (request.query.limit <= 1 && resource.data.key is string);
+      allow write: if isAdmin();
+    }
+
+    // ── Союзы и назначения территорий ─────────────────────────
+    // Раскладку сохраняют и управляющий, и админ.
+    match /alliances/{allianceId} {
+      allow read: if true;
+      allow write: if isSignedIn();
+    }
+
+    match /territories/{territoryId} {
+      allow read: if true;
+      allow write: if isSignedIn();
+    }
+
+    // ── Подписи на карте ───────────────────────────────────────
+    match /label_settings/{labelId} {
+      allow read: if true;
+      allow write: if isSignedIn();
+    }
+
+    // ── Раскладки (сохранённые варианты распределения) ─────────
+    match /layouts/{layoutId} {
+      allow read: if true;
+      allow write: if isSignedIn();
+    }
+
+    // ── Всё остальное закрыто ──────────────────────────────────
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

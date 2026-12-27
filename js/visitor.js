@@ -7,7 +7,7 @@ import {
   flashAllianceTerritories, scrollToMap, focusAllianceTerritories,
 } from './map-core.js';
 import { renderAlliancesRanking } from './common-ui.js';
-import { loginWithKey, loginAdmin, validateSession } from './auth.js';
+import { loginWithKey, loginAdmin, validateSession } from './auth.js?v=20261227';
 
 document.addEventListener('DOMContentLoaded', () => {
   initTheme();

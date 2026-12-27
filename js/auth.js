@@ -1,6 +1,6 @@
 import { db, auth } from './firebase-config.js';
 import {
-  collection, query, where, getDocs, doc, getDoc
+  collection, query, where, getDocs, doc, getDoc, limit
 } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
 import {
   signInWithEmailAndPassword, signOut, onAuthStateChanged, signInAnonymously
@@ -26,7 +26,9 @@ export async function loginWithKey(key) {
 
   let snap;
   try {
-    const q = query(collection(db, 'access_keys'), where('key', '==', key.trim().toUpperCase()));
+    // limit(1) обязателен: правила Firestore разрешают анонимный list только
+    // для точечного поиска (request.query.limit <= 1)
+    const q = query(collection(db, 'access_keys'), where('key', '==', key.trim().toUpperCase()), limit(1));
     snap = await getDocs(q);
   } catch (e) {
     // permission-denied — почти всегда unpublished/неверные правила Firestore

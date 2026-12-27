@@ -24,7 +24,7 @@ import {
   normalizeMapSvg, defaultCategories, sanitizeCategories, emptyIncome, emptyBonus,
   makeCategoryId, legacyTerritories, CATEGORY_ICONS, BONUS_TYPES,
 } from './maps-store.js';
-import { requireAuth, logout } from './auth.js';
+import { requireAuth, logout } from './auth.js?v=20261227';
 import { pickUniqueColor } from './palette.js';
 import {
   renderAlliancesRanking, renderAllianceSelect, syncLabelSliders,

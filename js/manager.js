@@ -22,7 +22,7 @@ import {
   getActiveMap, getFilterTypes, getTerritoryIcon,
 } from './map-core.js';
 import { listMaps, getActiveMapId, setActiveMapId } from './maps-store.js';
-import { requireAuth, logout } from './auth.js';
+import { requireAuth, logout } from './auth.js?v=20261227';
 import { pickUniqueColor } from './palette.js';
 import {
   renderAlliancesRanking, renderAllianceSelect, syncLabelSliders,
