@@ -57,16 +57,21 @@ let focusGeneration = 0;
 
 // Перекраска состояния pan/zoom после смены режима (заполняется в addMapControls)
 let refreshPanState = null;
-// Внешнее управление режимом редактирования в полноэкранном режиме
-let applyEditModeExternal = null;
+// Перерисовка кнопок управления картой (ставится в addMapControls)
+let renderControlsRef = null;
+
+/**
+ * Состояние режима редактирования карты. Живёт на уровне модуля, а не внутри
+ * addMapControls: хуки _getEditMode/_setEditMode должны работать даже если
+ * svg-pan-zoom не инициализировался (иначе тап по территории падал бы).
+ */
+const editModeState = { value: false };
 
 /**
  * Включает/выключает режим редактирования карты извне (переключатель в FS-панели).
- * Нужен мобильным устройствам: там редактирование по умолчанию выключено,
- * и без явного переключателя инструменты остаются неактивными.
  */
 export function setMapEditMode(val) {
-  applyEditModeExternal?.(!!val);
+  svgRoot?.parentElement?._setEditMode?.(!!val);
 }
 
 /** Текущее состояние режима редактирования (для перерисовки переключателя). */
@@ -806,13 +811,26 @@ function showTerritoryInfo(id) {
   overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
 }
 
+/**
+ * Заглушка svg-pan-zoom: используется, если библиотека не смогла обработать
+ * карту. Нужна, чтобы кнопки управления и обработка тапа по территориям
+ * работали на любой карте, а не только на «правильной».
+ */
+function createPanZoomStub() {
+  const noop = () => {};
+  return {
+    enableZoom: noop, enablePan: noop, disablePan: noop,
+    zoomIn: noop, zoomOut: noop, resize: noop, fit: noop, center: noop,
+    getZoom: () => 1, panBy: noop, zoomAtPointBy: noop,
+  };
+}
+
 function addMapControls(container, pz, interactive, handleTerritoryClick, onFullscreenEditToggle) {
   const isTouch = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
-  let editMode = interactive && !isTouch;
   let panEnabled = isTouch ? true : !interactive;
   let isFullscreen = false;
   let fullscreenEditPanel = false;
-  let savedEdit = editMode;
+  let savedEdit = editModeState.value;
   let savedPan = panEnabled;
   const controls = document.createElement('div');
   controls.className = 'map-controls';
@@ -832,8 +850,8 @@ function addMapControls(container, pz, interactive, handleTerritoryClick, onFull
       if (isFullscreen) {
         html += `<button data-action="toggleFullscreenEdit" class="${fullscreenEditPanel ? 'active' : ''}" title="${fullscreenEditPanel ? 'Скрыть инструменты' : 'Инструменты редактирования'}"><i class="fas fa-tools"></i></button>`;
       } else {
-        const editTitle = editMode ? 'Редактирование включено' : 'Редактирование выключено';
-        html += `<button data-action="toggleEdit" class="${editMode ? 'active' : ''}" title="${editTitle}"><i class="fas fa-pen"></i></button>`;
+        const editTitle = editModeState.value ? 'Редактирование включено' : 'Редактирование выключено';
+        html += `<button data-action="toggleEdit" class="${editModeState.value ? 'active' : ''}" title="${editTitle}"><i class="fas fa-pen"></i></button>`;
       }
     }
     if (!isFullscreen) {
@@ -1056,6 +1074,28 @@ function addMapControls(container, pz, interactive, handleTerritoryClick, onFull
     }
   };
 
+  /**
+   * Территория под точкой касания. Берём весь стек элементов (elementsFromPoint),
+   * а не верхний: на загруженных картах территорию может перекрывать обводка
+   * соседней, слой подписей или собственная группа — верхний элемент при этом
+   * не является территорией, и тап терялся.
+   */
+  const territoryAtPoint = (x, y) => {
+    let stack = [];
+    try { stack = document.elementsFromPoint(x, y) || []; } catch (e) { stack = []; }
+    if (!stack.length) {
+      const one = document.elementFromPoint(x, y);
+      stack = one ? [one] : [];
+    }
+    for (const el of stack) {
+      if (!el || !el.closest) continue;
+      if (el.closest('#labels')) continue;
+      const t = el.closest('.territory');
+      if (t) return t;
+    }
+    return null;
+  };
+
   const onTouchEnd = (e) => {
     if (isDragMode && !touchLabelPicking()) return;
     let handled = false;
@@ -1064,9 +1104,7 @@ function addMapControls(container, pz, interactive, handleTerritoryClick, onFull
       if (dt < TAP_TIME_LIMIT) {
         const touch = e.changedTouches && e.changedTouches[0];
         if (touch) {
-          let el = document.elementFromPoint(touch.clientX, touch.clientY);
-          if (el && el.closest && el.closest('#labels')) el = null;
-          const territory = el && el.closest ? el.closest('.territory') : null;
+          const territory = territoryAtPoint(touch.clientX, touch.clientY);
           if (territory) {
             // Решение «показать информацию или выделить» принимает
             // handleTerritoryClick: он учитывает interactive и режим редактирования.
@@ -1096,7 +1134,11 @@ function addMapControls(container, pz, interactive, handleTerritoryClick, onFull
   container.addEventListener('touchcancel', onTouchCancel, { passive: true });
 
   const enterFullscreen = async () => {
-    savedEdit = editMode; savedPan = panEnabled; editMode = false; panEnabled = true; isFullscreen = true; fullscreenEditPanel = false;
+    savedEdit = editModeState.value; savedPan = panEnabled;
+    // На тач-устройствах режим редактирования не выключаем: панель инструментов
+    // и выделение территорий должны работать одновременно.
+    if (!isTouch) editModeState.value = false;
+    panEnabled = true; isFullscreen = true; fullscreenEditPanel = false;
     container.classList.add('is-fullscreen');
     // applyInteraction() читает isMapFullscreen(): класс уже должен быть на месте,
     // иначе режим тачпада (D&D на телефоне) не учтётся и pan останется выключенным.
@@ -1116,7 +1158,7 @@ function addMapControls(container, pz, interactive, handleTerritoryClick, onFull
 
   const exitFullscreen = async () => {
     isFullscreen = false; fullscreenEditPanel = false; container.classList.remove('is-fullscreen', 'fullscreen-fallback'); document.body.classList.remove('no-scroll');
-    editMode = savedEdit; panEnabled = savedPan; render(); applyInteraction();
+    editModeState.value = savedEdit; panEnabled = savedPan; render(); applyInteraction();
     if (onFullscreenEditToggle) onFullscreenEditToggle(false);
     try {
       if (document.fullscreenElement) await document.exitFullscreen();
@@ -1140,27 +1182,22 @@ function addMapControls(container, pz, interactive, handleTerritoryClick, onFull
     if (action === 'zoomIn') pz.zoomIn();
     else if (action === 'zoomOut') pz.zoomOut();
     else if (action === 'reset') { pz.resize(); pz.fit(); pz.center(); }
-    else if (action === 'toggleEdit') { if (isFullscreen) return; editMode = !editMode; render(); }
+    else if (action === 'toggleEdit') { if (isFullscreen) return; editModeState.value = !editModeState.value; render(); }
     else if (action === 'toggleFullscreenEdit') {
       if (!isFullscreen) return;
       fullscreenEditPanel = !fullscreenEditPanel;
       // На десктопе панель инструментов по-прежнему сразу включает редактирование.
-      // На тач-устройствах editMode остаётся под явным переключателем в панели:
-      // случайный тап по карте не должен менять раскладку.
-      if (!isTouch) editMode = fullscreenEditPanel;
+      // На тач-устройствах режим не трогаем: он включён по умолчанию, а случайный
+      // тап по карте не должен менять раскладку.
+      if (!isTouch) editModeState.value = fullscreenEditPanel;
       render();
       if (onFullscreenEditToggle) onFullscreenEditToggle(fullscreenEditPanel);
     }
     else if (action === 'togglePan') { if (isFullscreen) return; panEnabled = !panEnabled; render(); applyInteraction(); }
     else if (action === 'fullscreen') { if (isFullscreen) await exitFullscreen(); else await enterFullscreen(); }
   });
-  container._getEditMode = () => editMode;
-  container._setEditMode = (val) => {
-    editMode = !!val;
-    render();
-  };
-  // Хук для setMapEditMode() из страниц (переключатель в FS-панели)
-  applyEditModeExternal = (val) => container._setEditMode(val);
+  // Перерисовку кнопок отдаём наружу: _setEditMode живёт в initMap
+  renderControlsRef = render;
 }
 
 /**
@@ -1265,6 +1302,12 @@ export async function initMap({ containerId, interactive = false, clickHandler =
 
   await loadResourceNames();
 
+  // Режим редактирования включён по умолчанию и на тач-устройствах тоже:
+  // иначе тап по территории показывал бы информацию вместо выделения,
+  // и в режиме «Территории → Союз» территории не выбирались бы с телефона.
+  editModeState.value = !!interactive;
+  renderControlsRef = null;
+
   const handleTerritoryClick = (id, el) => {
     if (container._suppressClick) return;
     if (!interactive) {
@@ -1282,6 +1325,15 @@ export async function initMap({ containerId, interactive = false, clickHandler =
       return;
     }
     if (clickHandler) clickHandler(id, el); else toggleSelection(el);
+  };
+
+  // Хуки режима редактирования задаём здесь, а не в addMapControls: если
+  // svg-pan-zoom не инициализировался (или карта нестандартная), handleTerritoryClick
+  // всё равно найдёт _getEditMode и не упадёт на новой карте.
+  container._getEditMode = () => editModeState.value;
+  container._setEditMode = (val) => {
+    editModeState.value = !!val;
+    renderControlsRef?.();
   };
 
   if (typeof svgPanZoom === 'function') {
@@ -1302,22 +1354,30 @@ export async function initMap({ containerId, interactive = false, clickHandler =
       });
       
       panZoom.enableZoom();
+    } catch (e) {
+      //svg-pan-zoom не смог инициализировать нестандартную карту (свой viewBox,
+      // группы, отсутствие width/height). Панорамы и зума не будет, но кнопки
+      // управления и обработчики тапа по территориям должны появиться всё равно —
+      // иначе на такой карте территории нельзя было бы выделять.
+      console.warn('[map] svg-pan-zoom не инициализирован, работаем без зума:', e);
+      panZoom = createPanZoomStub();
+    }
+  } else {
+    console.warn('[map] svg-pan-zoom не подключён, работаем без зума');
+    panZoom = createPanZoomStub();
+  }
 
-      // Пинч-зум обрабатывается в addMapControls (своими touch-обработчиками):
-      // библиотека 3.6.1 не умеет масштабировать двумя пальцами, а жёсткий
-      // preventDefault здесь отменял жест ещё до нашего обработчика.
-
-      const doFit = () => { try { panZoom.resize(); panZoom.fit(); panZoom.center(); } catch (e) {} };
-      doFit(); requestAnimationFrame(doFit); setTimeout(doFit, 150); setTimeout(doFit, 500);
-      try {
-        let lastW = 0, lastH = 0;
-        new ResizeObserver(() => {
-          const w = container.clientWidth, h = container.clientHeight;
-          if (w > 0 && h > 0 && (w !== lastW || h !== lastH)) { lastW = w; lastH = h; doFit(); }
-        }).observe(container);
-      } catch (e) {}
-      addMapControls(container, panZoom, interactive, handleTerritoryClick, onFullscreenEditToggle);
+  if (panZoom) {
+    const doFit = () => { try { panZoom.resize(); panZoom.fit(); panZoom.center(); } catch (e) {} };
+    doFit(); requestAnimationFrame(doFit); setTimeout(doFit, 150); setTimeout(doFit, 500);
+    try {
+      let lastW = 0, lastH = 0;
+      new ResizeObserver(() => {
+        const w = container.clientWidth, h = container.clientHeight;
+        if (w > 0 && h > 0 && (w !== lastW || h !== lastH)) { lastW = w; lastH = h; doFit(); }
+      }).observe(container);
     } catch (e) {}
+    addMapControls(container, panZoom, interactive, handleTerritoryClick, onFullscreenEditToggle);
   }
 
   await loadAllData();
