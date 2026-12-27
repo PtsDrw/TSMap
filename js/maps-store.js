@@ -168,8 +168,129 @@ export function sanitizeTerritoryMeta(raw) {
 }
 
 /**
+ * Разбор <path> из прямых команд (M/L/H/V/Z, в т.ч. относительных) в список
+ * подконтуров: [{ pts: [[x,y], ...], closed }]. null — если есть кривые.
+ */
+function linearSubpaths(d) {
+  const tokens = String(d).match(/[A-Za-z][^A-Za-z]*/g) || [];
+  const subs = [];
+  let cur = null;
+  let x = 0, y = 0;
+  for (const tk of tokens) {
+    const cmd = tk[0];
+    if (!'MmLlHhVvZz'.includes(cmd)) return null;
+    const nums = (tk.slice(1).match(/-?\d*\.?\d+(?:e[-+]?\d+)?/gi) || []).map(Number);
+    if (cmd === 'M' || cmd === 'm') {
+      for (let i = 0; i + 1 < nums.length; i += 2) {
+        x = cmd === 'M' ? nums[i] : x + nums[i];
+        y = cmd === 'M' ? nums[i + 1] : y + nums[i + 1];
+        if (i === 0) { cur = { pts: [[x, y]], closed: false }; subs.push(cur); }
+        else cur.pts.push([x, y]);
+      }
+    } else if (cmd === 'L' || cmd === 'l') {
+      for (let i = 0; i + 1 < nums.length; i += 2) {
+        x = cmd === 'L' ? nums[i] : x + nums[i];
+        y = cmd === 'L' ? nums[i + 1] : y + nums[i + 1];
+        if (cur) cur.pts.push([x, y]);
+      }
+    } else if (cmd === 'H' || cmd === 'h') {
+      for (const n of nums) { x = cmd === 'H' ? n : x + n; if (cur) cur.pts.push([x, y]); }
+    } else if (cmd === 'V' || cmd === 'v') {
+      for (const n of nums) { y = cmd === 'V' ? n : y + n; if (cur) cur.pts.push([x, y]); }
+    } else if (cmd === 'Z' || cmd === 'z') {
+      if (cur) { cur.closed = true; x = cur.pts[0][0]; y = cur.pts[0][1]; }
+    }
+  }
+  return subs;
+}
+
+const samePt = (a, b, eps = 0.5) => Math.abs(a[0] - b[0]) <= eps && Math.abs(a[1] - b[1]) <= eps;
+
+/**
+ * Сшивает подконтуры, у которых конец одного совпадает с началом другого,
+ * в один замкнутый контур. Illustrator нередко экспортирует территорию
+ * как набор отрезков-подконтуров (M...l...M...l...) — по отдельности у них
+ * нулевая площадь заливки, и кликнуть внутрь территории невозможно.
+ */
+function mergeSubpaths(subs) {
+  const used = new Array(subs.length).fill(false);
+  const out = [];
+  for (let i = 0; i < subs.length; i++) {
+    if (used[i]) continue;
+    used[i] = true;
+    const chain = subs[i].pts.slice();
+    let closed = subs[i].closed;
+    if (!closed) {
+      let progressed = true;
+      while (progressed && !closed) {
+        progressed = false;
+        const end = chain[chain.length - 1];
+        for (let j = 0; j < subs.length; j++) {
+          if (used[j]) continue;
+          const p = subs[j].pts;
+          if (!p.length) continue;
+          if (samePt(p[0], end)) {
+            used[j] = true;
+            for (let k = 1; k < p.length; k++) chain.push(p[k]);
+            progressed = true;
+            break;
+          }
+          if (samePt(p[p.length - 1], end)) {
+            used[j] = true;
+            for (let k = p.length - 2; k >= 0; k--) chain.push(p[k]);
+            progressed = true;
+            break;
+          }
+        }
+        if (chain.length > 2 && samePt(chain[0], chain[chain.length - 1])) closed = true;
+      }
+    }
+    out.push({ pts: chain, closed });
+  }
+  return out;
+}
+
+function subpathsToD(subs) {
+  const fmt = (n) => String(+n.toFixed(2));
+  return subs.map((sp) => {
+    const pts = (sp.closed && sp.pts.length > 2 && samePt(sp.pts[0], sp.pts[sp.pts.length - 1]))
+      ? sp.pts.slice(0, -1) : sp.pts;
+    let s = `M${fmt(pts[0][0])},${fmt(pts[0][1])}`;
+    for (let i = 1; i < pts.length; i++) s += `L${fmt(pts[i][0])},${fmt(pts[i][1])}`;
+    if (sp.closed) s += 'Z';
+    return s;
+  }).join('');
+}
+
+/**
+ * Починяет контуры территорий в SVG (или в корне карты): разбитые на
+ * отрезки-подконтуры контуры сшиваются в один замкнутый контур.
+ * Уже правильные фигуры (один замкнутый подконтур / кривые) не трогает.
+ * @returns {number} сколько путей исправлено
+ */
+export function repairTerritoryPaths(root) {
+  if (!root || typeof root.querySelectorAll !== 'function') return 0;
+  let fixed = 0;
+  root.querySelectorAll('path.territory').forEach((el) => {
+    if (el.closest && el.closest('defs, style, #labels')) return;
+    const d = el.getAttribute('d') || '';
+    if (!d) return;
+    const subs = linearSubpaths(d);
+    if (!subs || subs.length < 2) return;
+    const merged = mergeSubpaths(subs);
+    const hasClosed = merged.some((sp) => sp.closed);
+    if (!hasClosed) return;
+    el.setAttribute('d', subpathsToD(merged));
+    fixed++;
+  });
+  return fixed;
+}
+
+/**
  * Готовит SVG к работе приложения:
  *  - фигуры с id помечаются классом «territory» (иначе карта не интерактивна);
+ *  - разбитые на отрезки контуры-территории сшиваются в замкнутые фигуры
+ *    (иначе внутрь фигуры не кликнуть — нет заливаемой площади);
  *  - гарантируется слой подписей <g id="labels">, иначе подписи не рисуются.
  * @returns {{svgText:string, territoryIds:string[], viewBox:string|null}}
  */
@@ -193,6 +314,9 @@ export function normalizeMapSvg(text) {
   });
 
   if (!ids.length) throw new Error('В SVG нет ни одной фигуры с id — территории не найдены');
+
+  // Контуры, экспортированные Illustrator'ом отдельными отрезками, — чиним
+  repairTerritoryPaths(svg);
 
   let labels = svg.querySelector('#labels');
   if (!labels) {

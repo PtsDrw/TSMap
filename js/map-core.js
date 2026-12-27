@@ -13,7 +13,7 @@ import {
 } from './constants.js';
 import {
   getMap, getActiveMapId, defaultCategories, sanitizeCategories,
-  sanitizeTerritoryMeta, BONUS_TYPES,
+  sanitizeTerritoryMeta, BONUS_TYPES, repairTerritoryPaths,
 } from './maps-store.js';
 
 // Проброс типов бонусов для UI (common-ui.js)
@@ -1290,6 +1290,10 @@ export async function initMap({ containerId, interactive = false, clickHandler =
   }
   svgRoot = container.querySelector('svg');
   if (!svgRoot) return null;
+  // Карты, загруженные до починки контуров, могут содержать пути, разбитые
+  // на отрезки-подконтуры (без них нет заливаемой площади и территории
+  // не кликаются) — чиним на месте
+  repairTerritoryPaths(svgRoot);
   // Размеры карты задаёт CSS (#game-map — старая карта, .map-svg — загруженные:
   // у них свой id, поэтому без класса svg остаётся размером по умолчанию 300×150)
   svgRoot.classList.add('map-svg');

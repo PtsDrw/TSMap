@@ -16,14 +16,25 @@ export function clearSession() { localStorage.removeItem(SESSION_KEY); }
 
 export async function loginWithKey(key) {
   // ⭐ Анонимный вход в Firebase (обязательно для правил request.auth != null)
+  // Не фатально: вход по ключу работает и без анонимной сессии, поэтому
+  // при ошибке продолжаем — иначе «недостаточно прав» ломает весь вход.
   try {
     if (!auth.currentUser) await signInAnonymously(auth);
   } catch (e) {
     console.warn('Anonymous auth failed (включите в Firebase Console → Authentication):', e.message);
   }
 
-  const q = query(collection(db, 'access_keys'), where('key', '==', key.trim().toUpperCase()));
-  const snap = await getDocs(q);
+  let snap;
+  try {
+    const q = query(collection(db, 'access_keys'), where('key', '==', key.trim().toUpperCase()));
+    snap = await getDocs(q);
+  } catch (e) {
+    // permission-denied — почти всегда unpublished/неверные правила Firestore
+    if (e.code === 'permission-denied' || /permission/i.test(e.message || '')) {
+      throw new Error('Нет прав на проверку ключа. Опубликуйте правила Firestore (см. firestore.rules)');
+    }
+    throw e;
+  }
   if (snap.empty) throw new Error('Ключ не найден');
 
   const d = snap.docs[0];
