@@ -8,7 +8,12 @@
 // Коллекция Firestore «maps», документ — одна карта:
 //   { name, createdAt, svgText, viewBox, territoryCount,
 //     categories: [{ id, name, icon, resourceName, noIncome, income: {1..6} }],
-//     territories: { [territoryId]: { cat, level } } }
+//     territories: { [territoryId]: { cat, level } },
+//     sides: { enabled, zones: { [territoryId]: zoneId } } }   // карта 5 сезона
+//
+// «Стороны света» (sides) — карта, разбитая на 9 квадрат-секций (повёрнутых
+// на 45°): 8 штатов вокруг центральной карты. zoneId — ключ из SIDE_ZONES,
+// 'center' — центральная карта сезона. У карт без sides поведение прежнее.
 //
 // Активный вариант карты хранится в meta/current.activeMapId.
 
@@ -153,6 +158,167 @@ export function sanitizeCategories(list) {
     });
   });
   return out.length ? out : defaultCategories();
+}
+
+// ═══ Стороны света (карты, разделённые на 9 секций) ═══
+
+// Девять зон в порядке обхода: 4 угла, 4 стороны, центр.
+// Порядок задаёт и порядок кнопок переключателя на карте.
+export const SIDE_ZONES = [
+  { id: 'nw', name: 'Северо-Запад' },
+  { id: 'n', name: 'Север' },
+  { id: 'ne', name: 'Северо-Восток' },
+  { id: 'w', name: 'Запад' },
+  { id: 'center', name: 'Центр' },
+  { id: 'e', name: 'Восток' },
+  { id: 'sw', name: 'Юго-Запад' },
+  { id: 's', name: 'Юг' },
+  { id: 'se', name: 'Юго-Восток' },
+];
+
+/** id зоны → запись SIDE_ZONES (null для неизвестного id). */
+export function getSideZone(id) {
+  return SIDE_ZONES.find((z) => z.id === id) || null;
+}
+
+/**
+ * Приводит разметку сторон света к виду { enabled, zones: { territoryId: zoneId } }.
+ * Возвращает null, если разметки нет (обычная карта).
+ */
+export function sanitizeSides(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const valid = new Set(SIDE_ZONES.map((z) => z.id));
+  const zones = {};
+  Object.entries(raw.zones || {}).forEach(([tid, zid]) => {
+    if (valid.has(zid)) zones[tid] = zid;
+  });
+  return { enabled: !!raw.enabled || Object.keys(zones).length > 0, zones };
+}
+
+/**
+ * Авто-разметка territories → зоны по геометрии: карта повёрнута на 45°,
+ * поэтому «строки/столбцы» сетки — диагональные координаты u=x+y и v=x-y.
+ *
+ * Алгоритм:
+ *  1. Координаты кластеризуются в «ряды» решётки: внутри ряда значения близки,
+ *     между рядами — большой разрыв (шаг решётки). Порог = медиана зазоров +
+ *     множитель, чтобы микрозазоры внутри ряда не роняли кластеры.
+ *  2. Ряды делятся на 3 группы (верх/середина/низ) с лишним рядом в середине:
+ *     для решётки 13×13 это 4/5/4 — центральная секция 5×5 (центральный штат
+ *     сезона), восемь штатов — угловые и сторонние секции вокруг неё.
+ *
+ * Метод работает для любой квадратной сетки без знания конкретного viewBox.
+ * @param {{id:string, x:number, y:number}[]} territories центры территорий
+ * @returns {{[territoryId]: string}|null} null, если разметить не удалось
+ */
+export function autoAssignSides(territories) {
+  if (!Array.isArray(territories) || territories.length < 9) return null;
+  const pts = territories
+    .map((t) => ({ id: t.id, u: t.x + t.y, v: t.x - t.y }))
+    .filter((p) => Number.isFinite(p.u) && Number.isFinite(p.v));
+  if (pts.length < 9) return null;
+
+  /**
+   * Кластеризует значения оси в ряды решётки.
+   * @returns {{ index: (val:number)=>number, count:number }}
+   */
+  const clusterRows = (values) => {
+    const sorted = [...values].sort((a, b) => a - b);
+    const span = sorted[sorted.length - 1] - sorted[0];
+    if (!(span > 0)) return { index: () => 0, count: 1 };
+
+    // Зазоры между соседними отсортированными значениями.
+    // Зазоры делятся на «внутри ряда» (малые) и «между рядами» (большие).
+    // Ищем самый резкий разрыв между самими зазорами — границу двух групп;
+    // порог ставим в логарифмической середине между ними.
+    const diffs = [];
+    for (let i = 1; i < sorted.length; i++) diffs.push(sorted[i] - sorted[i - 1]);
+    const pos = diffs.filter((d) => d > 0).sort((a, b) => a - b);
+
+    let tol = span / 20;
+    if (pos.length >= 2) {
+      // Ищем самый резкий разрыв только среди зазоров не меньше среднего:
+      // микрозазоры внутри ряда (доли пикселя от округления SVG) дают
+      // ложные огромные отношения и не должны выбирать порог.
+      const meanGap = span / diffs.length;
+      let bestRatio = 0, at = -1;
+      for (let i = 0; i + 1 < pos.length; i++) {
+        if (pos[i] < meanGap) continue;
+        const ratio = pos[i + 1] / pos[i];
+        if (ratio > bestRatio) { bestRatio = ratio; at = i; }
+      }
+      if (at >= 0 && bestRatio > 1.5) {
+        tol = Math.sqrt(pos[at] * pos[at + 1]);
+      } else {
+        // Нет чёткого разрыва: зазор «между рядами» — самый большой,
+        // порог между ним и максимальным «внутренним» зазором.
+        // Если все зазоры одного размера (идеальная решётка), порог —
+        // половина зазора, иначе кластеры не разделятся.
+        const mx = pos[pos.length - 1];
+        const inner = pos[pos.length - 2];
+        tol = inner > 0 && mx !== inner ? Math.sqrt(mx * inner) : mx * 0.5;
+      }
+    }
+
+    // Representatives рядов: среднее значение каждого кластера
+    const reps = [];
+    let cur = [sorted[0]];
+    for (let i = 1; i < sorted.length; i++) {
+      if (sorted[i] - sorted[i - 1] > tol) { reps.push(cur); cur = [sorted[i]]; }
+      else cur.push(sorted[i]);
+    }
+    reps.push(cur);
+    const centers = reps.map((r) => r.reduce((s, v) => s + v, 0) / r.length);
+
+    return {
+      count: centers.length,
+      index: (val) => {
+        let idx = 0;
+        for (let i = 1; i < centers.length; i++) {
+          if (val >= (centers[i - 1] + centers[i]) / 2) idx = i;
+        }
+        return idx;
+      },
+    };
+  };
+
+  const uAxis = clusterRows(pts.map((p) => p.u));
+  const vAxis = clusterRows(pts.map((p) => p.v));
+
+  // Деление рядов на 3 группы: лишний ряд — в середине (центральный штат).
+  const split = (count) => {
+    const top = Math.floor(count / 3);
+    const mid = count - 2 * top;
+    return (idx) => (idx < top ? 0 : (idx < top + mid ? 1 : 2));
+  };
+  const uGroup = split(uAxis.count);
+  const vGroup = split(vAxis.count);
+
+  const zones = {};
+  pts.forEach((p) => {
+    const row = uGroup(uAxis.index(p.u));   // 0 — север, 2 — юг
+    const col = vGroup(vAxis.index(p.v));   // 0 — запад, 2 — восток
+    zones[p.id] = SIDE_ZONES[row * 3 + col].id;
+  });
+  return zones;
+}
+
+/**
+ * Центры территорий карты (для авто-разметки сторон света).
+ * @param {Element} svg корневой <svg> с уже размеченными .territory
+ * @returns {{id:string, x:number, y:number}[]}
+ */
+export function territoryCenters(svg) {
+  if (!svg || typeof svg.querySelectorAll !== 'function') return [];
+  const out = [];
+  svg.querySelectorAll('.territory').forEach((el) => {
+    if (!el.id || el.id === 'A') return;
+    let box = null;
+    try { box = el.getBBox(); } catch (e) { return; }
+    if (!box || (!box.width && !box.height)) return;
+    out.push({ id: el.id, x: box.x + box.width / 2, y: box.y + box.height / 2 });
+  });
+  return out;
 }
 
 /** Приводит настройки территории к виду { cat, level }. */
@@ -333,6 +499,123 @@ export function normalizeMapSvg(text) {
   };
 }
 
+/**
+ * Размножение карты: одна и та же карта-кубок (квартал сезона) копируется
+ * 9 раз и складывается в единую большую карту сезона.
+ *
+ * Копия карты — ромб (квадрат, повёрнутый на 45°), поэтому копии стыкуются
+ * не углами в квадратной сетке, а длинными сторонами в ромбовидной укладке:
+ * центр + 4 соседа по сторонам (сдвиг на пол-диагонали) + 4 в «углах»
+ * (сдвиг на полную диагональ). Вместе они образуют большой ромб 3×3 без
+ * пустот между частями.
+ *
+ * Каждая копия:
+ *  - поворачивается на k×90° (k — из массива rot, 0..3) — соседние штаты
+ *    это те же клетки, повёрнутые вокруг центра;
+ *  - сдвигается в свою позицию ромбовидной сетки;
+ *  - id всех её фигур получают префикс копии (ID1 → c1_ID1), чтобы id
+ *    не конфликтовали и настройки категорий можно было задавать отдельно.
+ *
+ * Порядок позиций совпадает с SIDE_ZONES: nw, n, ne, w, center, e, sw, s, se.
+ *
+ * @param {string} svgText SVG одной копии карты (уже нормализованный)
+ * @param {{rot?: number[], gap?: number}} opts
+ *   rot — 9 чисел 0..3 (сколько раз повернуть каждую копию; по умолчанию
+ *         0 для центра и по часовой стрелке по сторонам);
+ *   gap — зазор между копиями в единицах viewBox (по умолчанию 0).
+ * @returns {{svgText:string, viewBox:string, territoryIds:string[]}}
+ */
+export function tileMapSvg(svgText, { rot = null, gap = 0 } = {}) {
+  const parsed = new DOMParser().parseFromString(String(svgText || ''), 'image/svg+xml');
+  const src = parsed.documentElement;
+  if (!src || src.nodeName === 'parsererror') {
+    throw new Error('Файл не является корректным SVG');
+  }
+
+  const vb = String(src.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
+  const W = vb.length === 4 ? vb[2] : 0;
+  const H = vb.length === 4 ? vb[3] : 0;
+  if (!W || !H) throw new Error('В SVG нет корректного viewBox — размножение невозможно');
+
+  // Позиции 9 копий в долях диагонали копии (romb-сетка 3×3):
+  // соседи по длинной стороне смещены на пол-диагонали, «угловые» — на диагональ.
+  const POSITIONS = [
+    [-0.5, -0.5], // nw
+    [0, -1],      // n
+    [0.5, -0.5],  // ne
+    [-1, 0],      // w
+    [0, 0],       // center
+    [1, 0],       // e
+    [-0.5, 0.5],  // sw
+    [0, 1],       // s
+    [0.5, 0.5],   // se
+  ];
+
+  // rot по умолчанию: центр без поворота, остальные по часовой стрелке.
+  const defaultRot = [0, 1, 2, 3, 0, 3, 2, 1, 0];
+  const rots = Array.isArray(rot) && rot.length === 9 ? rot.map((r) => ((r % 4) + 4) % 4) : defaultRot;
+
+  // Общий холст: ромб занимает 3×3 диагонали копии; gap — зазор по диагонали.
+  const g = gap || 0;
+  const outW = (W + g) * 3;
+  const outH = (H + g) * 3;
+
+  const out = parsed.createElementNS(SVG_NS, 'svg');
+  out.setAttribute('xmlns', SVG_NS);
+  out.setAttribute('viewBox', `0 0 ${outW} ${outH}`);
+
+  const allIds = [];
+
+  for (let i = 0; i < 9; i++) {
+    const [px, py] = POSITIONS[i];
+    const prefix = `c${i}_`;
+
+    const copy = src.cloneNode(true);
+    // Копия вставляется целиком (с viewBox корня не нужно — он у нас общий)
+    copy.removeAttribute('viewBox');
+    copy.removeAttribute('width');
+    copy.removeAttribute('height');
+
+    // Поворот вокруг центра копии + сдвиг в позицию ромбовидной сетки.
+    // Координаты копии в долях W/H: позиция (px,py) — центр копии относительно
+    // центра холста; +1.5 переводит из «долей диагонали вокруг центра»
+    // в координаты холста (центр копии c4 оказывается в (1.5W, 1.5H)).
+    const rotDeg = rots[i] * 90;
+    const tx = (px + 1.5) * (W + g);
+    const ty = (py + 1.5) * (H + g);
+    const cx = W / 2;
+    const cy = H / 2;
+    const tf = `translate(${tx},${ty}) translate(${cx},${cy}) rotate(${rotDeg}) translate(${-cx},${-cy})`;
+
+    const wrap = parsed.createElementNS(SVG_NS, 'g');
+    wrap.setAttribute('transform', tf);
+    // data-side: id зоны SIDE_ZONES, к которой относится эта копия.
+    // Нужен, чтобы компас мог показывать/скрывать целые ромбы.
+    wrap.setAttribute('data-side', SIDE_ZONES[i].id);
+    wrap.appendChild(copy);
+    out.appendChild(wrap);
+
+    // Переименовываем id фигур копии, чтобы не было конфликтов
+    copy.querySelectorAll('*').forEach((el) => {
+      if (!el.id) return;
+      el.id = prefix + el.id;
+    });
+    // Служебный слой подписей копии тоже переименовываем
+    const labels = copy.querySelector('#labels');
+    if (labels) labels.id = prefix + 'labels';
+
+    copy.querySelectorAll('.territory').forEach((el) => {
+      if (el.id) allIds.push(el.id);
+    });
+  }
+
+  return {
+    svgText: new XMLSerializer().serializeToString(out),
+    viewBox: `0 0 ${outW} ${outH}`,
+    territoryIds: allIds,
+  };
+}
+
 /** Собирает запись карты перед сохранением в Firestore. */
 export function buildMapRecord({ id = null, name, svgText, categories, territories = {} }) {
   return {
@@ -362,6 +645,7 @@ export async function listMaps() {
       territoryCount: data.territoryCount || Object.keys(sanitizeTerritoryMeta(data.territories)).length,
       configuredCount: Object.keys(sanitizeTerritoryMeta(data.territories)).length,
       hasSvg: !!data.svgText,
+      sides: sanitizeSides(data.sides),
     });
   });
   maps.sort((a, b) => (b.createdAt?.toDate?.() || 0) - (a.createdAt?.toDate?.() || 0));
@@ -382,6 +666,7 @@ export async function getMap(id) {
     svgText: data.svgText || '',
     categories: sanitizeCategories(data.categories),
     territories: sanitizeTerritoryMeta(data.territories),
+    sides: sanitizeSides(data.sides),
   };
 }
 
@@ -403,6 +688,7 @@ export async function saveMap(map) {
     payload.svgText = map.svgText;
     payload.viewBox = map.viewBox || null;
   }
+  if (map.sides !== undefined) payload.sides = sanitizeSides(map.sides);
   await setDoc(doc(db, MAPS_COLLECTION, map.id), payload, { merge: true });
   return map.id;
 }
@@ -412,10 +698,10 @@ export async function saveMap(map) {
  * Можно передать готовый id (например, фиксированный) — тогда повторный вызов
  * с тем же id перезапишет ту же запись, а не создаст дубль.
  */
-export async function createMap({ id = null, name, svgText, categories, territories = {} }) {
+export async function createMap({ id = null, name, svgText, categories, territories = {}, sides = null }) {
   const mapId = id || `map_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const clean = sanitizeTerritoryMeta(territories);
-  await setDoc(doc(db, MAPS_COLLECTION, mapId), {
+  const payload = {
     name: String(name || 'Карта без названия'),
     svgText,
     categories: sanitizeCategories(categories),
@@ -423,7 +709,9 @@ export async function createMap({ id = null, name, svgText, categories, territor
     territoryCount: Object.keys(clean).length,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
-  });
+  };
+  if (sides !== null && sides !== undefined) payload.sides = sanitizeSides(sides);
+  await setDoc(doc(db, MAPS_COLLECTION, mapId), payload);
   return mapId;
 }
 

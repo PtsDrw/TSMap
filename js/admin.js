@@ -18,11 +18,13 @@ import {
   setMapEditMode, isMapEditMode,
   getActiveMap, getCategories, getTerritoryMeta, refreshMapMeta,
   getTerritoryCategory, getTerritoryLevel,
+  getSidesInfo,
 } from './map-core.js';
 import {
   listMaps, getMap, deleteMap, createMap, saveMap, setActiveMapId, getActiveMapId,
   normalizeMapSvg, defaultCategories, sanitizeCategories, emptyIncome, emptyBonus,
   makeCategoryId, legacyTerritories, CATEGORY_ICONS, BONUS_TYPES,
+  SIDE_ZONES, sanitizeSides, autoAssignSides, territoryCenters, tileMapSvg,
 } from './maps-store.js';
 import { requireAuth, logout } from './auth.js?v=20261227';
 import { pickUniqueColor } from './palette.js';
@@ -304,6 +306,7 @@ function initKeyModal() {
 let currentMap = null;        // запись карты из Firestore (null — встроенная карта)
 let workingCategories = [];   // категории открытого варианта карты
 let workingTerritories = {};  // { territoryId: { cat, level } }
+let workingSides = null;      // разметка сторон света { enabled, zones } или null
 
 const ICON_LABELS = { city: 'Город', bastion: 'Бастион', trade: 'Торговый пост' };
 // Короткие подписи бонусов для узких селектов в таблице уровней
@@ -319,6 +322,7 @@ function initMapManager() {
   currentMap = getActiveMap();
   workingCategories = getCategories();
   workingTerritories = getTerritoryMeta();
+  workingSides = getSidesInfo();
 
   renderCategorySelect();
   renderLevelSelect();
@@ -334,6 +338,16 @@ function initMapManager() {
   on('btn-close-categories', 'click', () => closeModal('modal-categories'));
   on('btn-add-category', 'click', addCategoryRow);
   on('btn-save-categories', 'click', saveCategoriesFromModal);
+
+  on('btn-manage-sides', 'click', openSidesModal);
+  on('btn-close-sides', 'click', () => closeModal('modal-sides'));
+  on('btn-sides-auto', 'click', autoAssignSidesManual);
+  on('btn-save-sides', 'click', saveSidesFromModal);
+
+  on('btn-tile-map', 'click', openTileModal);
+  on('btn-close-tile', 'click', () => closeModal('modal-tile'));
+  on('btn-tile-reset', 'click', resetTileRots);
+  on('btn-tile-create', 'click', createTiledMap);
 
   on('maps-list', 'click', handleMapsListClick);
   on('cat-select', 'change', updateCategoryHint);
@@ -358,8 +372,11 @@ function renderMapInfo() {
   const name = currentMap?.name || 'Встроенная карта 217 штата';
   const total = getAllTerritoryIds().length;
   const configured = Object.keys(workingTerritories).length;
+  const sidesNote = workingSides?.enabled
+    ? `<br><i class="fas fa-compass mr-1 text-amber-500"></i>Стороны света: <b>${Object.keys(workingSides.zones || {}).length}</b> терр. размечено`
+    : '';
   el.innerHTML = `<i class="fas fa-map-marked-alt mr-1"></i>Открыта: <b>${escapeHtml(name)}</b><br>
-    Настроено территорий: ${configured} из ${total}${currentMap ? '' : ' (встроенная карта не настраивается)'}`;
+    Настроено территорий: ${configured} из ${total}${currentMap ? '' : ' (встроенная карта не настраивается)'}${sidesNote}`;
   updateCategoryHint();
 }
 
@@ -627,8 +644,9 @@ async function persistMapMeta() {
       name: currentMap.name,
       categories: workingCategories,
       territories: workingTerritories,
+      sides: workingSides,
     });
-    refreshMapMeta({ categories: workingCategories, territories: workingTerritories });
+    refreshMapMeta({ categories: workingCategories, territories: workingTerritories, sides: workingSides });
     renderCategorySelect();
     renderMapInfo();
     renderMapsList();
@@ -777,6 +795,175 @@ async function saveCategoriesFromModal() {
   closeModal('modal-categories');
   renderCategoriesModal();
   toast('Категории и добыча сохранены', 'success');
+}
+
+/* ─── Стороны света (карты, разделённые на 9 секций) ─── */
+
+function openSidesModal() {
+  if (!currentMap) return toast('Разметка задаётся для загруженного варианта карты — загрузите SVG', 'error');
+  renderSidesModal();
+  openModal('modal-sides');
+}
+
+/** Состояние модалки: вкл/выкл + зоны, редактируемые до «Сохранить». */
+function sidesDraft() {
+  return {
+    enabled: !!workingSides?.enabled,
+    zones: { ...(workingSides?.zones || {}) },
+  };
+}
+
+let sidesDraftState = null;
+
+function renderSidesModal() {
+  const cb = document.getElementById('sides-enabled');
+  const zonesEl = document.getElementById('sides-zones');
+  const summaryEl = document.getElementById('sides-summary');
+  if (!zonesEl) return;
+  if (!sidesDraftState) sidesDraftState = sidesDraft();
+  if (cb) cb.checked = sidesDraftState.enabled;
+
+  const allIds = getAllTerritoryIds();
+  const zoneOf = (tid) => sidesDraftState.zones[tid] || null;
+  const counts = {};
+  allIds.forEach((tid) => {
+    const z = zoneOf(tid);
+    if (z) counts[z] = (counts[z] || 0) + 1;
+  });
+  const unassigned = allIds.filter((tid) => !zoneOf(tid)).length;
+
+  if (summaryEl) {
+    summaryEl.textContent = unassigned
+      ? `Без зоны: ${unassigned} из ${allIds.length} терр. — они останутся на «Полной карте сезона».`
+      : `Все ${allIds.length} территорий размечены по секциям.`;
+  }
+
+  // Карточка на каждую из 9 зон: счётчик + список территорий с селектом зоны
+  zonesEl.innerHTML = SIDE_ZONES.map((z) => {
+    const inZone = allIds.filter((tid) => zoneOf(tid) === z.id);
+    const rows = inZone.map((tid) => `
+      <div class="flex items-center gap-1 text-[11px]">
+        <span class="flex-1 truncate font-mono" title="${escapeHtml(tid)}">${escapeHtml(tid)}</span>
+        <button data-move-zone="${escapeHtml(tid)}" data-from="${z.id}"
+                class="px-1.5 py-0.5 bg-gray-200 dark:bg-gray-700 rounded hover:bg-gray-300 dark:hover:bg-gray-600"
+                title="Переместить в другую секцию"><i class="fas fa-arrows-alt"></i></button>
+      </div>`).join('');
+    return `
+      <div class="border dark:border-gray-700 rounded p-2 ${z.id === 'center' ? 'ring-1 ring-yellow-500/60' : ''}">
+        <div class="flex items-center justify-between mb-1">
+          <span class="text-xs font-semibold ${z.id === 'center' ? 'text-yellow-600 dark:text-yellow-400' : ''}">${z.name}</span>
+          <span class="text-[10px] text-gray-500">${inZone.length} терр.</span>
+        </div>
+        <div class="max-h-24 overflow-y-auto space-y-0.5">${rows || '<div class="text-[10px] text-gray-400 italic">пусто</div>'}</div>
+      </div>`;
+  }).join('');
+
+  zonesEl.querySelectorAll('[data-move-zone]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const tid = btn.dataset.moveZone;
+      const current = zoneOf(tid);
+      const idx = SIDE_ZONES.findIndex((z) => z.id === current);
+      const next = SIDE_ZONES[(idx + 1) % SIDE_ZONES.length];
+      sidesDraftState.zones[tid] = next.id;
+      renderSidesModal();
+    });
+  });
+}
+
+function autoAssignSidesManual() {
+  const svg = document.querySelector('#map-container svg');
+  const centers = territoryCenters(svg);
+  if (!centers.length) return toast('Нет территорий с геометрией для разметки', 'error');
+  const zones = autoAssignSides(centers);
+  if (!zones) return toast('Не удалось разметить карту автоматически', 'error');
+  sidesDraftState = sidesDraftState || sidesDraft();
+  sidesDraftState.zones = zones;
+  sidesDraftState.enabled = true;
+  const cb = document.getElementById('sides-enabled');
+  if (cb) cb.checked = true;
+  renderSidesModal();
+  toast('Разметка выполнена автоматически — проверьте и сохраните', 'success');
+}
+
+async function saveSidesFromModal() {
+  if (!currentMap) return;
+  const cb = document.getElementById('sides-enabled');
+  const enabled = !!cb?.checked;
+  const zones = enabled ? (sidesDraftState?.zones || {}) : {};
+  workingSides = sanitizeSides(enabled ? { enabled, zones } : null);
+  await persistMapMeta();
+  sidesDraftState = null;
+  closeModal('modal-sides');
+  toast(enabled ? 'Разметка сторон света сохранена' : 'Разметка сторон света выключена', 'success');
+}
+
+/* ─── Размножение карты (кубок сезона → полная карта 3×3) ─── */
+
+// Повороты 9 секций (строки сверху вниз, центр — пятая).
+// По умолчанию: центр без поворота, остальные по часовой стрелке.
+const TILE_DEFAULT_ROTS = [0, 1, 2, 3, 0, 3, 2, 1, 0];
+let tileRots = null;
+
+function openTileModal() {
+  if (!currentMap) return toast('Размножается загруженный вариант карты — загрузите SVG', 'error');
+  tileRots = TILE_DEFAULT_ROTS.slice();
+  const nameEl = document.getElementById('tile-name');
+  if (nameEl) nameEl.value = (currentMap?.name || 'Карта') + ' — полная';
+  renderTileModal();
+  openModal('modal-tile');
+}
+
+function resetTileRots() {
+  tileRots = TILE_DEFAULT_ROTS.slice();
+  renderTileModal();
+}
+
+function renderTileModal() {
+  const grid = document.getElementById('tile-grid');
+  const summary = document.getElementById('tile-summary');
+  if (!grid) return;
+  const icons = ['0°', '90°', '180°', '270°'];
+  grid.innerHTML = SIDE_ZONES.map((z, i) => `
+    <button type="button" data-tile-rot="${i}"
+            class="px-2 py-2 rounded border text-xs font-semibold transition
+                   ${z.id === 'center'
+                     ? 'border-yellow-500 bg-yellow-50 dark:bg-yellow-900/20 text-yellow-700 dark:text-yellow-300'
+                     : 'border-gray-300 dark:border-gray-600 bg-gray-100 dark:bg-gray-700 hover:bg-gray-200 dark:hover:bg-gray-600'}">
+      ${z.name}<br><span class="text-[10px] font-normal">${icons[tileRots[i]]}</span>
+    </button>`).join('');
+  grid.querySelectorAll('[data-tile-rot]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const i = parseInt(btn.dataset.tileRot, 10);
+      tileRots[i] = (tileRots[i] + 1) % 4;
+      renderTileModal();
+    });
+  });
+  if (summary) {
+    const total = getAllTerritoryIds().length;
+    summary.textContent = `Будет создано 9 копий × ${total} = ${total * 9} территорий. `
+      + 'После создания категории и уровни настраиваются как обычно.';
+  }
+}
+
+async function createTiledMap() {
+  if (!currentMap) return;
+  const name = (document.getElementById('tile-name')?.value || '').trim()
+    || (currentMap?.name || 'Карта') + ' — полная';
+  try {
+    const { svgText, territoryIds } = tileMapSvg(currentMap.svgText, { rot: tileRots });
+    const id = await createMap({
+      name,
+      svgText,
+      categories: defaultCategories(),
+      territories: {},
+    });
+    closeModal('modal-tile');
+    toast(`Карта «${name}» создана: территорий ${territoryIds.length}`, 'success');
+    window.location.href = 'admin.html?map=' + encodeURIComponent(id);
+  } catch (err) {
+    console.error(err);
+    toast('Не удалось размножить карту: ' + err.message, 'error');
+  }
 }
 
 /* ═══════════════════════════════════════════════════════════════

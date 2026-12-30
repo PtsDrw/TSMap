@@ -14,6 +14,7 @@ import {
 import {
   getMap, getActiveMapId, defaultCategories, sanitizeCategories,
   sanitizeTerritoryMeta, BONUS_TYPES, repairTerritoryPaths,
+  SIDE_ZONES, sanitizeSides,
 } from './maps-store.js';
 
 // Проброс типов бонусов для UI (common-ui.js)
@@ -30,6 +31,12 @@ let originalSvgViewBox = null;
 let activeMap = null;
 let categoryList = defaultCategories();
 let territoryMeta = {};
+// Разметка сторон света карты (9 секций): { enabled, zones: {tid: zoneId} }
+// или null у обычных карт. activeSide — текущий выбранный сектор ('all' —
+// вся карта сезона). Управляется панелью .side-picker у карты.
+let sidesInfo = null;
+let activeSide = 'all';
+let sidePickerEl = null;
 let labelSettings = {};
 let allianceMap = {};
 let territoryAssignments = {};
@@ -456,6 +463,8 @@ function buildLabelsLayer() {
   labelsLayer.querySelectorAll('.label').forEach(txt => { txt.style.display = 'none'; });
 
   const colors = getLabelStyleColors();
+  // Подписи рисуем на всей карте: выбранная сторона света — это вид камеры,
+  // а не ограничение данных (карта сезона остаётся видимой при панораме).
   getAllTerritoryIds().forEach(id => {
     const allianceId = territoryAssignments[id];
     const info = getTerritoryLevelLabel(id);
@@ -537,6 +546,179 @@ export function getTerritoryLevelLabel(id) {
   if (!icon) return null;
   const prefix = icon === 'bastion' ? 'B' : icon === 'trade' ? 'T' : 'G';
   return { prefix, level: getTerritoryLevel(id), kind: icon };
+}
+
+// ═══ Стороны света (карты, разделённые на 9 секций) ═══
+
+/** Разметка сторон света активного варианта карты (null — обычная карта). */
+export function getSidesInfo() { return sidesInfo; }
+
+/** Текущая выбранная сторона света: id зоны или 'all' (полная карта сезона). */
+export function getActiveSide() { return activeSide; }
+
+/** Id территорий, относящихся к зоне (null — все территории карты). */
+export function getSideTerritoryIds(sideId = activeSide) {
+  const all = getAllTerritoryIds();
+  // Размноженные карты: стороны света задаются копиями (g[data-side]),
+  // разметка зон не нужна — территориями стороны считается вся копия.
+  if (sideId !== 'all' && svgRoot) {
+    const g = svgRoot.querySelector(`g[data-side="${sideId}"]`);
+    if (g) {
+      const ids = [];
+      g.querySelectorAll('.territory').forEach((t) => { if (t.id) ids.push(t.id); });
+      return ids;
+    }
+  }
+  if (!sidesInfo?.enabled || !sidesInfo?.zones || sideId === 'all') return all;
+  return all.filter((id) => sidesInfo.zones[id] === sideId);
+}
+
+/**
+ * Переключает выбранную сторону света. Скрывает территории других зон,
+ * снимает выделение с ушедших за пределы выбранной зоны и центрирует
+ * выбранную сторону света в кадре.
+ * @param {string} sideId id зоны из SIDE_ZONES или 'all'
+ */
+export function setActiveSide(sideId) {
+  // Разрешаем переключение и для размноженных карт без разметки зон:
+  // стороны света в них задаются самими копиями (g[data-side]).
+  const hasTiledCopies = !!svgRoot?.querySelector('g[data-side]');
+  if (!sidesInfo?.enabled && !hasTiledCopies) { activeSide = 'all'; return; }
+  activeSide = (sideId === 'all' || SIDE_ZONES.some((z) => z.id === sideId)) ? sideId : 'all';
+  applySideVisibility();
+  // Снять выделение с территорий вне выбранной зоны
+  const allowed = new Set(getSideTerritoryIds(activeSide));
+  Array.from(selectedTerritories).forEach((id) => {
+    if (!allowed.has(id)) selectTerritory(id, false);
+  });
+  renderSidePicker();
+  // Центрировать выбранную сторону света.
+  // На размноженных картах (есть g[data-side]) зоны разметки могут отсутствовать —
+  // тогда центрируем по видимой группе-копии.
+  const sideEls = activeSide === 'all' ? [] : [...svgRoot.querySelectorAll(`g[data-side="${activeSide}"]`)];
+  if (activeSide === 'all') {
+    try { panZoom?.resize(); panZoom?.fit(); panZoom?.center(); } catch (e) {}
+  } else if (sideEls.length) {
+    const ids = [];
+    sideEls.forEach((g) => g.querySelectorAll('.territory').forEach((t) => { if (t.id) ids.push(t.id); }));
+    if (ids.length) focusTerritories(ids);
+  } else {
+    focusTerritories(getSideTerritoryIds(activeSide));
+  }
+}
+
+/**
+ * Показывает/скрывает целые ромбы-копии карты (data-side у <g> копии).
+ * Это основной механизм сторон света для размноженных карт: выбранная
+ * сторона — это ЦЕЛАЯ копия-ромб, остальные скрываются полностью.
+ * Для карт без data-side (обычные, не размноженные) — фолбэк по разметке зон.
+ */
+function applySideVisibility() {
+  if (!svgRoot) return;
+  // Размноженные карты: стороны света задаются самими копиями (g[data-side]),
+  // разметка зон не нужна — скрываем целые ромбы-копии.
+  const groups = [...svgRoot.querySelectorAll('g[data-side]')];
+  const hideOthers = groups.length
+    ? activeSide !== 'all'
+    : !!(sidesInfo?.enabled && activeSide !== 'all');
+
+  // 1) Размноженные карты: скрываем целые группы-копии по data-side
+  if (groups.length) {
+    groups.forEach((g) => {
+      const show = !hideOthers || g.getAttribute('data-side') === activeSide;
+      g.style.display = show ? '' : 'none';
+    });
+    return;
+  }
+
+  // 2) Обычные карты: скрываем территории и подписи по разметке зон
+  const allowed = hideOthers ? new Set(getSideTerritoryIds(activeSide)) : null;
+  svgRoot.querySelectorAll('.territory').forEach((el) => {
+    if (!el.id) return;
+    const show = !hideOthers || allowed.has(el.id);
+    el.style.display = show ? '' : 'none';
+  });
+  const labelsLayer = svgRoot.querySelector('#labels');
+  if (labelsLayer) {
+    labelsLayer.querySelectorAll('.label-group, .label').forEach((el) => {
+      const tid = el.getAttribute('data-id');
+      if (!tid) return;
+      const show = !hideOthers || (allowed && allowed.has(tid));
+      el.style.display = show ? '' : 'none';
+    });
+  }
+}
+
+/** Перерисовка панели выбора сторон света (кнопки + активное состояние). */
+function renderSidePicker() {
+  if (!sidePickerEl) return;
+  const zoneName = activeSide === 'all'
+    ? 'Полная карта сезона'
+    : (SIDE_ZONES.find((z) => z.id === activeSide)?.name || '');
+  sidePickerEl.querySelectorAll('[data-side]').forEach((btn) => {
+    const on = btn.dataset.side === activeSide;
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-pressed', String(on));
+  });
+  const label = sidePickerEl.querySelector('.side-picker-label');
+  if (label) label.textContent = zoneName;
+}
+
+/**
+ * Панель выбора стороны света у карты. Показывается только если у активного
+ * варианта карты включены «части света» (sides.enabled). Кнопка-компас
+ * раскрывает сетку 3×3: углы/стороны + «Полная карта сезона» по центру.
+ */
+function addSidePicker(container) {
+  // Компас показываем, если включена разметка сторон ИЛИ карта размножена
+  // (у копий есть data-side) — для размноженных сторон света задаются сами.
+  const hasTiledCopies = !!svgRoot?.querySelector('g[data-side]');
+  const sidesOn = !!sidesInfo?.enabled && Object.keys(sidesInfo.zones || {}).length > 0;
+  if (!sidesOn && !hasTiledCopies) return;
+  if (sidePickerEl) sidePickerEl.remove();
+
+  const el = document.createElement('div');
+  el.className = 'side-picker';
+  // Раскладка кнопок повторяет карту: квадрат повёрнут на 45°, поэтому
+  // сетка 3×3 в тех же «диагональных» координатах.
+  const cells = SIDE_ZONES.map((z) => ({ id: z.id, name: z.name }));
+  el.innerHTML = `
+    <button type="button" class="side-picker-toggle" title="Стороны света карты">
+      <i class="fas fa-compass"></i>
+    </button>
+    <div class="side-picker-menu hidden">
+      <div class="side-picker-grid">
+        ${cells.map((z) => `
+          <button type="button" data-side="${z.id}" title="${z.name}"
+                  class="${z.id === 'center' ? 'side-picker-center' : ''}">${z.name}</button>
+        `).join('')}
+      </div>
+      <button type="button" data-side="all" class="side-picker-all active">
+        <i class="fas fa-expand mr-1"></i>Полная карта сезона
+      </button>
+      <div class="side-picker-label">Полная карта сезона</div>
+    </div>`;
+
+  const toggle = el.querySelector('.side-picker-toggle');
+  const menu = el.querySelector('.side-picker-menu');
+  toggle.addEventListener('click', (e) => {
+    e.stopPropagation();
+    menu.classList.toggle('hidden');
+  });
+  el.addEventListener('click', (e) => e.stopPropagation());
+  el.addEventListener('touchstart', (e) => e.stopPropagation(), { passive: true });
+  menu.querySelectorAll('[data-side]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      setActiveSide(btn.dataset.side);
+      menu.classList.add('hidden');
+    });
+  });
+  // Клик мимо панели закрывает меню
+  document.addEventListener('click', () => menu.classList.add('hidden'));
+
+  sidePickerEl = el;
+  container.appendChild(el);
+  renderSidePicker();
 }
 
 /** Типы территорий для панели фильтров управляющего (зависят от варианта карты). */
@@ -1267,11 +1449,13 @@ export async function initMap({ containerId, interactive = false, clickHandler =
   if (activeMap) {
     categoryList = sanitizeCategories(activeMap.categories);
     territoryMeta = sanitizeTerritoryMeta(activeMap.territories);
+    sidesInfo = sanitizeSides(activeMap.sides);
     originalSvgText = activeMap.svgText;
   } else {
     // Старая карта остаётся на месте и работает без изменений
     categoryList = defaultCategories();
     territoryMeta = {};
+    sidesInfo = null;
     try {
       const res = await fetch('assets/map.svg');
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -1303,6 +1487,8 @@ export async function initMap({ containerId, interactive = false, clickHandler =
   buildMissingLabels();
   applyTerritoryClasses();
   addTradeLegend(container);
+  activeSide = 'all';
+  addSidePicker(container);
 
   await loadResourceNames();
 
@@ -1464,7 +1650,9 @@ export function setLabelSelectionHook(fn) {
 export function selectAllFiltered(filterFn) {
   if (!svgRoot) return 0;
   let count = 0;
-  getAllTerritoryIds().forEach(id => { if (!filterFn || filterFn(id)) { selectTerritory(id, true); count++; } });
+  // На картах со сторонами света «выбрать всё» действует в пределах
+  // выбранной стороны (как и фильтры/фокус союза).
+  getSideTerritoryIds().forEach(id => { if (!filterFn || filterFn(id)) { selectTerritory(id, true); count++; } });
   return count;
 }
 
@@ -1646,7 +1834,12 @@ export function focusTerritories(ids, { padding = 0.12, maxZoom = 6, duration = 
  */
 export function focusAllianceTerritories(allianceId, { assignments = null, ...opts } = {}) {
   const map = assignments || territoryAssignments;
-  const ids = Object.keys(map).filter(id => map[id] === allianceId);
+  let ids = Object.keys(map).filter(id => map[id] === allianceId);
+  // На картах со сторонами света фокус ограничивается выбранной стороной
+  if (sidesInfo?.enabled && activeSide !== 'all') {
+    const allowed = new Set(getSideTerritoryIds(activeSide));
+    ids = ids.filter(id => allowed.has(id));
+  }
   return focusTerritories(ids, opts);
 }
 
@@ -1967,7 +2160,8 @@ export function getAllTerritoryIds() {
 }
 export function getFilteredTerritories(filters) {
   const ids = [];
-  getAllTerritoryIds().forEach(id => {
+  // Фильтры по территориям действуют в пределах выбранной стороны света
+  getSideTerritoryIds().forEach(id => {
     const type = getTerritoryType(id);
     if (!type) return;
     // Тип без уровней (старые города) — фильтр хранит просто true
@@ -2003,9 +2197,16 @@ export function toggleIconsExternal() {
  * Применяет категории и настройки территорий без перезагрузки страницы:
  * перекрашивает маркеры и пересчитывает подписи.
  */
-export function refreshMapMeta({ categories = null, territories = null } = {}) {
+export function refreshMapMeta({ categories = null, territories = null, sides = undefined } = {}) {
   if (categories) categoryList = sanitizeCategories(categories);
   if (territories) territoryMeta = sanitizeTerritoryMeta(territories);
+  if (sides !== undefined) {
+    sidesInfo = sanitizeSides(sides);
+    // Панель сторон света появляется/исчезает вместе с разметкой
+    if (sidePickerEl) { sidePickerEl.remove(); sidePickerEl = null; }
+    const container = svgRoot?.parentElement;
+    if (container) addSidePicker(container);
+  }
   svgRoot?.querySelectorAll('.territory[class*="icon-"]').forEach((el) => {
     ['icon-city', 'icon-bastion', 'icon-trade'].forEach((c) => el.classList.remove(c));
   });

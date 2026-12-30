@@ -390,6 +390,129 @@
   border-color: #fbbf24;
 }
 
+/* ═══ Выбор стороны света (карты, разделённые на 9 секций) ═══ */
+.side-picker {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+}
+.side-picker-toggle {
+  width: 36px;
+  height: 36px;
+  background: rgba(255, 255, 255, 0.95);
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.15);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 16px;
+  color: #334155;
+  transition: background 0.15s, transform 0.1s;
+}
+.side-picker-toggle:hover { background: #fff; }
+.side-picker-toggle:active { transform: scale(0.94); }
+.dark .side-picker-toggle {
+  background: rgba(30, 41, 59, 0.95);
+  border-color: #475569;
+  color: #e5e7eb;
+}
+.dark .side-picker-toggle:hover { background: #1e293b; }
+.side-picker-menu {
+  margin-top: 4px;
+  background: rgba(255, 255, 255, 0.97);
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
+  padding: 8px;
+  user-select: none;
+}
+.side-picker-menu.hidden { display: none; }
+.dark .side-picker-menu {
+  background: rgba(30, 41, 59, 0.97);
+  border-color: #475569;
+}
+/* Сетка 3×3 повторяет квадрат карты, повёрнутый на 45° */
+.side-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 3px;
+}
+.side-picker-grid button {
+  padding: 5px 7px;
+  font-size: 10px;
+  line-height: 1.1;
+  background: #f1f5f9;
+  border: 1px solid #cbd5e1;
+  border-radius: 4px;
+  color: #334155;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.side-picker-grid button:hover { background: #e2e8f0; }
+.side-picker-grid button.active {
+  background: #3b82f6;
+  border-color: #2563eb;
+  color: #fff;
+}
+.side-picker-grid .side-picker-center {
+  background: #fef9c3;
+  border-color: #eab308;
+}
+.side-picker-grid .side-picker-center.active {
+  background: #3b82f6;
+  border-color: #2563eb;
+  color: #fff;
+}
+.dark .side-picker-grid button {
+  background: #1e293b;
+  border-color: #475569;
+  color: #e5e7eb;
+}
+.dark .side-picker-grid button:hover { background: #334155; }
+.dark .side-picker-grid .side-picker-center {
+  background: #422006;
+  border-color: #a16207;
+}
+.side-picker-all {
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+  padding: 5px 8px;
+  font-size: 11px;
+  background: #f1f5f9;
+  border: 1px solid #cbd5e1;
+  border-radius: 4px;
+  color: #334155;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.side-picker-all:hover { background: #e2e8f0; }
+.side-picker-all.active {
+  background: #3b82f6;
+  border-color: #2563eb;
+  color: #fff;
+}
+.dark .side-picker-all {
+  background: #1e293b;
+  border-color: #475569;
+  color: #e5e7eb;
+}
+.dark .side-picker-all:hover { background: #334155; }
+.side-picker-label {
+  margin-top: 5px;
+  font-size: 10px;
+  color: #64748b;
+  text-align: center;
+  width: 100%;
+}
+.dark .side-picker-label { color: #94a3b8; }
+
 /* ═══ Fullscreen режим ═══ */
 #map-container.is-fullscreen,
 #map-container.fullscreen-fallback {
